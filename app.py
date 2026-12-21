@@ -827,6 +827,7 @@ WELCOME = (
     "/close <id|ticker> — close a trade\n"
     "/roi [id|ticker] — ROI for a trade or all open trades\n"
     "/status — open trades and ROI\n"
+    "/list — tradeable tickers on Kraken\n"
     f"🌐 Dashboard: http://127.0.0.1:{FLASK_PORT}/"
 )
 

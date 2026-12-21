@@ -1,0 +1,35 @@
+services:
+  # OpenCode server: LLM/agent that the app consumes over HTTP (SDK) and that talks to the MCP.
+  opencode-server:
+    build:
+      context: .
+      dockerfile: Dockerfile.opencode
+    container_name: opencode-mcp
+    ports:
+      - "127.0.0.1:4096:4096"
+    environment:
+      MCP_SERVER_URL: ${MCP_SERVER_URL:-http://host.docker.internal:3607/mcp}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    # Required on Linux so the container can reach an MCP running on the host.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  # Kraken app: Telegram bot + Flask dashboard.
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile.app
+    container_name: kraken-app
+    depends_on:
+      - opencode-server
+    ports:
+      - "5002:5002"
+    env_file:
+      - .env
+    environment:
+      OPENCODE_SERVER_URL: http://opencode-server:4096
+      OPENCODE_MODEL: ${OPENCODE_MODEL:-claude-sonnet-4-5}
+      FLASK_HOST: 0.0.0.0
+      FLASK_PORT: 5002
+    restart: unless-stopped

@@ -1356,13 +1356,17 @@ def run_flask():
 # =========================
 # MAIN
 # =========================
+async def _preload_market_data() -> None:
+    try:
+        await asyncio.to_thread(data.download_all)
+    except Exception:
+        logger.exception("background market data preload failed")
+
+
 async def main_async():
     global _app
     # Preload Kraken universe at startup
     await asyncio.to_thread(universe.refresh)
-
-    # Preload market data + indicators so Flask can serve them immediately
-    await asyncio.to_thread(data.download_all)
 
     tg_app = Application.builder().token(TELEGRAM_TOKEN).build()
     tg_app.add_handler(CommandHandler("start", cmd_start))
@@ -1381,6 +1385,9 @@ async def main_async():
 
     asyncio.create_task(check_exit_conditions())
     logger.info("Telegram bot ready. Commands: /scan /open <n|ticker> /close <id|ticker> /roi [x] /status /list")
+
+    # Preload market data after the bot is pollable; otherwise /help is unreachable for minutes.
+    asyncio.create_task(_preload_market_data())
 
     try:
         await asyncio.Event().wait()

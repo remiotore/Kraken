@@ -104,14 +104,27 @@ It then starts `opencode serve --hostname 0.0.0.0 --port 4096`. Full permissions
 
 ## Telegram usage
 
-- `/scan` — refreshes Kraken, asks the MCP for opportunities, and replies with a numbered list.
+- `/scan` — two-phase scan: Phase 1 asks the MCP which tickers are affected by recent news (no price data). Phase 2 downloads OHLCV and computes indicators only for those candidates, then asks the MCP again for final opportunities. Replies with a numbered list.
 - `/open <n|ticker>` — opens the scan result at position `n` (1-based) or matching `ticker` immediately; no confirmation step.
 - `/close <id|ticker>` — closes a trade by ID, or the single open trade for `ticker`. If several open trades match a ticker, it lists their IDs.
 - `/roi [id|ticker]` — ROI for all open trades, or for one trade (current price while open, exit price when closed).
 - `/status` — open trades and ROI.
 - `/start` — shows this help.
+- `/list` — lists Kraken tickers grouped by category (crypto spot, xStocks spot/futures, forex, commodities, indices).
 
 Use `/close <id>` when several trades share a ticker so the target is unambiguous.
+
+## Two-phase scan (token savings)
+
+The previous single-pass flow downloaded OHLCV and computed indicators for **every** symbol on Kraken and injected all of them into the MCP prompt. That is the largest token cost.
+
+The `/scan` command now runs in two phases:
+
+1. **Phase 1 — news filter.** Refreshes the Kraken universe and asks the MCP which tickers are affected by recent news. Only the ticker list is sent (no OHLCV/indicators), so the prompt is small.
+2. **Phase 2 — indicator review.** Downloads OHLCV and computes indicators (EMA50/EMA200, ROC, ATR, CMF, Bollinger bands, RSI, SMA, volatility) **only for the candidates from Phase 1**, then asks the MCP again for final trade recommendations.
+
+Result: price data is fetched and sent to the model only for a small subset of tickers instead of the whole Kraken universe.
+
 
 ## Without Docker
 

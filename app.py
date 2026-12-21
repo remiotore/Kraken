@@ -8,6 +8,7 @@ import threading
 import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
+from statistics import mean, stdev
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import ccxt
@@ -34,6 +35,12 @@ OPENCODE_MODEL = os.getenv("OPENCODE_MODEL", "claude-sonnet-4-5")
 TRADES_FILE = Path("trades.json")
 MONITOR_INTERVAL_SECONDS = 10
 TRADE_SIZE_USD = float(os.getenv("TRADE_SIZE_USD", "100"))
+
+# Market data + indicators
+DATA_DIR = Path("market_data")
+TIMEFRAMES = ["1h", "4h", "1d"]
+OHLCV_LIMIT = 200
+INDICATOR_TF = "1h"
 
 # Kraken
 KRAKEN_API_KEY = os.getenv("KRAKEN_API_KEY", "")
@@ -292,11 +299,12 @@ class KrakenUniverse:
 
 For each relevant macro event, choose the MOST DIRECTLY affected ticker from the list above and return ONLY this table:
 
-| Ticker | Direction (LONG/SHORT) | Intensity (low/medium/high/extreme) | Hold (hours/days/weeks) | Deterministic exit |
+| Ticker | Direction (LONG/SHORT) | Intensity (0-5 icons, 5=extreme, 0="0") | Hold (hours/days/weeks) | Deterministic exit |
 
 Rules:
 - **Ticker must be EXACTLY one of the symbols listed above.** Do not invent tickers. If an asset is not in the list, do not include it.
-- Intensity = probability that the asset will spike in that direction (low = smooth move; extreme = strong catalyst, not priced-in, high gap risk).
+- Use the "Ticker data (indicators)" section (close, sma20, Bollinger bands, rsi14, volatility) to gauge the move room before picking intensity.
+- Intensity = icon strength 0-5: "0" = no edge, "●●●●●" = extreme (strong catalyst, not priced-in, high gap risk). Output intensity as the icon string only, e.g. "●●●".
 - Deterministic exit = objective and verifiable condition to close (e.g. "close if it loses X", "close when data Y is published", "close if spread Z crosses W", "close after N days"). No "when convenient".
 - Maximum 10 rows. If there is no clear edge, say so.
 - Cite source and date of each news item. If data is missing, write "insufficient".
@@ -402,6 +410,199 @@ class KrakenRouter:
             return None
 
 
+# =========================
+# MARKET DATA DOWNLOAD + INDICATORS (stdlib; swap in ta-lib when available)
+# =========================
+def _sma(values: List[float], period: int) -> Optional[float]:
+    if len(values) < period:
+        return None
+    return mean(values[-period:])
+
+
+def _stdev(values: List[float], period: int) -> Optional[float]:
+    if len(values) < 2:
+        return None
+    return stdev(values[-period:])
+
+
+def _rsi(closes: List[float], period: int = 14) -> Optional[float]:
+    if len(closes) < period + 1:
+        return None
+    gains: List[float] = []
+    losses: List[float] = []
+    for i in range(1, len(closes)):
+        change = closes[i] - closes[i - 1]
+        gains.append(max(change, 0.0))
+        losses.append(max(-change, 0.0))
+    avg_gain = mean(gains[-period:])
+    avg_loss = mean(losses[-period:])
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def _ema(values: List[float], period: int) -> Optional[float]:
+    if len(values) < period:
+        return None
+    k = 2.0 / (period + 1.0)
+    ema = mean(values[:period])
+    for v in values[period:]:
+        ema = v * k + ema * (1.0 - k)
+    return ema
+
+
+def _roc(closes: List[float], period: int = 14) -> Optional[float]:
+    if len(closes) < period + 1:
+        return None
+    prev = closes[-period - 1]
+    if prev == 0:
+        return None
+    return (closes[-1] - prev) / prev * 100.0
+
+
+def _atr(highs: List[float], lows: List[float], closes: List[float], period: int = 14) -> Optional[float]:
+    if len(closes) < period + 1:
+        return None
+    trs: List[float] = []
+    for i in range(1, len(closes)):
+        trs.append(max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+        ))
+    return mean(trs[-period:])
+
+
+def _cmf(highs: List[float], lows: List[float], closes: List[float], volumes: List[float], period: int = 20) -> Optional[float]:
+    if len(closes) < period:
+        return None
+    mfm_sum = 0.0
+    vol_sum = 0.0
+    for i in range(len(closes) - period, len(closes)):
+        hi, lo, cl, vo = highs[i], lows[i], closes[i], volumes[i]
+        if hi == lo:
+            mfm = 0.0
+        else:
+            mfm = ((cl - lo) - (hi - cl)) / (hi - lo)
+        mfm_sum += mfm * vo
+        vol_sum += vo
+    if vol_sum == 0:
+        return None
+    return mfm_sum / vol_sum
+
+
+def _indicators(closes: List[float], highs: Optional[List[float]] = None, lows: Optional[List[float]] = None, volumes: Optional[List[float]] = None) -> Dict[str, Optional[float]]:
+    return {
+        "sma20": _sma(closes, 20),
+        "stdev20": _stdev(closes, 20),
+        "rsi14": _rsi(closes),
+        "ema50": _ema(closes, 50),
+        "ema200": _ema(closes, 200),
+        "roc14": _roc(closes),
+        "atr14": _atr(highs, lows, closes) if highs is not None and lows is not None else None,
+        "cmf20": _cmf(highs, lows, closes, volumes) if highs is not None and lows is not None and volumes is not None else None,
+    }
+
+
+class KrakenData:
+    def __init__(self, universe: "KrakenUniverse"):
+        self.universe = universe
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    def _path(self, symbol: str, timeframe: str) -> Path:
+        safe = symbol.replace("/", "_").replace(":", "_")
+        return DATA_DIR / timeframe / f"{safe}.json"
+
+    def download_ohlcv(self, symbol: str, timeframe: str, venue: str, limit: int = OHLCV_LIMIT) -> List[List[float]]:
+        ex = self.universe.futures if venue == "futures" else self.universe.spot
+        try:
+            ohlcv = ex.fetch_ohlcv(symbol, timeframe, limit=limit)
+        except Exception as e:
+            logger.warning("download_ohlcv(%s %s %s): %s", symbol, timeframe, venue, e)
+            return []
+        path = self._path(symbol, timeframe)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.write_text(json.dumps(ohlcv), encoding="utf-8")
+        except Exception as e:
+            logger.warning("write_ohlcv(%s): %s", path, e)
+        return ohlcv
+
+    def download_all(self, timeframes: List[str] = TIMEFRAMES, limit: int = OHLCV_LIMIT) -> None:
+        self.universe.ensure_loaded()
+        seen: Set[str] = set()
+        for sym in self.universe.all_symbols:
+            if sym in seen:
+                continue
+            seen.add(sym)
+            venue, _ = self.universe.resolve(sym) or ("spot", sym)
+            for tf in timeframes:
+                self.download_ohlcv(sym, tf, venue, limit=limit)
+
+    def download_for(self, symbols: List[str], timeframes: List[str] = TIMEFRAMES, limit: int = OHLCV_LIMIT) -> None:
+        self.universe.ensure_loaded()
+        seen: Set[str] = set()
+        for sym in symbols:
+            if sym in seen:
+                continue
+            seen.add(sym)
+            venue, _ = self.universe.resolve(sym) or ("spot", sym)
+            for tf in timeframes:
+                self.download_ohlcv(sym, tf, venue, limit=limit)
+
+    def summary_for(self, symbol: str, timeframe: str = INDICATOR_TF) -> str:
+        path = self._path(symbol, timeframe)
+        if not path.exists():
+            return f"{symbol}: no data"
+        try:
+            ohlcv = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return f"{symbol}: unreadable data"
+        if not ohlcv:
+            return f"{symbol}: empty data"
+        closes = [float(c[4]) for c in ohlcv]
+        highs = [float(c[2]) for c in ohlcv]
+        lows = [float(c[3]) for c in ohlcv]
+        volumes = [float(c[5]) for c in ohlcv]
+        ind = _indicators(closes, highs, lows, volumes)
+        last = closes[-1]
+        sma = ind["sma20"]
+        std = ind["stdev20"]
+        rsi = ind["rsi14"]
+        ema50 = ind["ema50"]
+        ema200 = ind["ema200"]
+        roc = ind["roc14"]
+        atr = ind["atr14"]
+        cmf = ind["cmf20"]
+        bb_upper = (sma + 2 * std) if (sma is not None and std is not None) else None
+        bb_lower = (sma - 2 * std) if (sma is not None and std is not None) else None
+        vol = (std / last * 100) if (std and last) else None
+        parts = [f"{symbol} close={last:.4f}"]
+        if sma is not None:
+            parts.append(f"sma20={sma:.4f}")
+        if bb_upper is not None and bb_lower is not None:
+            parts.append(f"bb=[{bb_lower:.4f},{bb_upper:.4f}]")
+        if rsi is not None:
+            parts.append(f"rsi14={rsi:.1f}")
+        if ema50 is not None:
+            parts.append(f"ema50={ema50:.4f}")
+        if ema200 is not None:
+            parts.append(f"ema200={ema200:.4f}")
+        if roc is not None:
+            parts.append(f"roc14={roc:.2f}")
+        if atr is not None:
+            parts.append(f"atr14={atr:.4f}")
+        if cmf is not None:
+            parts.append(f"cmf20={cmf:.4f}")
+        if vol is not None:
+            parts.append(f"vol={vol:.2f}%")
+        return " | ".join(parts)
+
+
+data = KrakenData(universe)
+
+
 router = KrakenRouter()
 
 # =========================
@@ -465,11 +666,18 @@ def parse_macro_table(markdown: str) -> List[Dict[str, str]]:
         rows.append({
             "ticker": cells[0],
             "direction": cells[1].upper(),
-            "intensity": cells[2].lower(),
+            "intensity": _parse_intensity(cells[2]),
             "hold": cells[3],
             "exit": cells[4],
         })
     return rows
+
+
+def _parse_intensity(raw: str) -> int:
+    raw = raw.strip()
+    if raw == "0":
+        return 0
+    return min(max(raw.count("●"), 0), 5)
 
 
 # =========================
@@ -608,9 +816,13 @@ async def notify(text: str) -> None:
 # =========================
 LAST_SCAN: List[Dict[str, str]] = []
 
+INTENSITY_ICONS = {0: "0", 1: "●", 2: "●●", 3: "●●●", 4: "●●●●", 5: "●●●●●"}
+
 WELCOME = (
     "🤖 Macro-trader bot (Kraken).\n"
-    "/scan — refresh Kraken tickers and run macro scan\n"
+    "/start — welcome message\n"
+    "/help — list all commands\n"
+    "/scan — refresh Kraken tickers, compute indicators, and run macro scan\n"
     "/open <n|ticker> — open a scan result immediately\n"
     "/close <id|ticker> — close a trade\n"
     "/roi [id|ticker] — ROI for a trade or all open trades\n"
@@ -651,26 +863,75 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_text("\n".join(lines))
 
 
+async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await asyncio.to_thread(universe.ensure_loaded)
+    groups = [
+        ("Crypto (spot)", universe.crypto_spot),
+        ("xStocks (spot)", universe.xstocks_spot),
+        ("xStocks (futures)", universe.xstocks_futures),
+        ("Forex (futures)", universe.forex_futures),
+        ("Commodities (futures)", universe.commodities_futures),
+        ("Indices (futures)", universe.indices_futures),
+    ]
+    lines = ["*Tickers disponibles en Kraken*"]
+    total = 0
+    for name, syms in groups:
+        shown = syms[:40]
+        lines.append(f"\n*{name}* ({len(syms)}):")
+        lines.append(", ".join(shown))
+        total += len(syms)
+        if len(syms) > 40:
+            lines.append(f"  … and {len(syms) - 40} more")
+    lines.append(f"\nTotal: {total} tickers. Use /open <ticker> to trade.")
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
 async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text("🔎 Refreshing Kraken tickers and running macro scan…")
+    await update.message.reply_text("🔎 Phase 1/2: scanning news for affected tickers…")
     try:
         # 1) Refresh Kraken universe
         await asyncio.to_thread(universe.refresh)
 
-        # 2) Build dynamic prompt with available tickers
+        # 2) Phase 1: ask MCP which tickers are affected by recent news.
+        #    No indicator data is sent yet, so the prompt stays small.
         prompt = universe.build_prompt()
-        logger.info("Macro prompt built (%d chars)", len(prompt))
-
-        # 3) Run MCP
         raw = await mcp_client.run_macro_prompt(prompt)
         rows = parse_macro_table(raw)
 
         if not rows:
             LAST_SCAN.clear()
-            await update.message.reply_text("⚠️ No clear opportunities.")
+            await update.message.reply_text("⚠️ No tickers affected by recent news.")
             return
 
-        # 4) Validate each ticker exists on Kraken
+        # Keep only candidates that resolve on Kraken.
+        candidates = [r["ticker"] for r in rows if universe.resolve(r["ticker"]) is not None]
+        if not candidates:
+            LAST_SCAN.clear()
+            await update.message.reply_text("⚠️ No tradeable tickers affected by news.")
+            return
+
+        # 3) Phase 2: download OHLCV + indicators only for the candidate tickers.
+        await update.message.reply_text(f"📊 Phase 2/2: computing indicators for {len(candidates)} candidate(s)…")
+        await asyncio.to_thread(data.download_for, candidates)
+
+        # 4) Build prompt with indicator data for the subset and ask MCP for final recommendations.
+        data_lines = []
+        for sym in sorted(candidates):
+            data_lines.append(data.summary_for(sym, INDICATOR_TF))
+        prompt = universe.build_prompt()
+        if data_lines:
+            prompt += "\n\n## Ticker data (indicators, " + INDICATOR_TF + ")\n" + "\n".join(data_lines)
+        logger.info("Macro prompt built (%d chars)", len(prompt))
+
+        raw = await mcp_client.run_macro_prompt(prompt)
+        rows = parse_macro_table(raw)
+
+        if not rows:
+            LAST_SCAN.clear()
+            await update.message.reply_text("⚠️ No clear opportunities after indicator review.")
+            return
+
+        # 5) Validate each ticker exists on Kraken.
         valid_rows: List[Dict[str, str]] = []
         invalid: List[str] = []
         for r in rows:
@@ -694,7 +955,9 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         LAST_SCAN.extend(valid_rows)
         lines = ["*Opportunities* — reply /open <n> or /open <ticker>:"]
         for i, r in enumerate(valid_rows, 1):
-            lines.append(f"{i}. {r['ticker']} {r['direction']} [{r['intensity']}] – {r['exit']}")
+            icons = INTENSITY_ICONS.get(r['intensity'], '0')
+            desc = f"{r['direction']} — {r['exit']}"
+            lines.append(f"{i}. ||{icons}|| - ||{r['ticker']}|| - {desc}")
         if invalid:
             lines.append(f"\n⚠️ Dropped (not on Kraken): {', '.join(invalid[:5])}")
         await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
@@ -1062,6 +1325,26 @@ def api_history(ticker: str):
     return jsonify(router.get_history(ticker))
 
 
+@flask_app.route("/api/data/<path:ticker>")
+def api_data(ticker: str):
+    return jsonify({"summary": data.summary_for(ticker, INDICATOR_TF)})
+
+
+@flask_app.route("/api/data/all")
+def api_data_all():
+    return jsonify([data.summary_for(sym, INDICATOR_TF) for sym in sorted(universe.all_symbols)])
+
+
+@flask_app.route("/api/data/refresh", methods=["POST"])
+def api_data_refresh():
+    try:
+        data.download_all()
+        return jsonify({"status": "ok"})
+    except Exception as e:
+        logger.exception("data refresh failed: %s", e)
+        return jsonify({"status": "error", "error": str(e)}), 500
+
+
 def run_flask():
     from werkzeug.serving import make_server
     server = make_server(FLASK_HOST, FLASK_PORT, flask_app, threaded=True)
@@ -1077,6 +1360,9 @@ async def main_async():
     # Preload Kraken universe at startup
     await asyncio.to_thread(universe.refresh)
 
+    # Preload market data + indicators so Flask can serve them immediately
+    await asyncio.to_thread(data.download_all)
+
     tg_app = Application.builder().token(TELEGRAM_TOKEN).build()
     tg_app.add_handler(CommandHandler("start", cmd_start))
     tg_app.add_handler(CommandHandler("help", cmd_help))
@@ -1085,6 +1371,7 @@ async def main_async():
     tg_app.add_handler(CommandHandler("close", cmd_close))
     tg_app.add_handler(CommandHandler("scan", cmd_scan))
     tg_app.add_handler(CommandHandler("roi", cmd_roi))
+    tg_app.add_handler(CommandHandler("list", cmd_list))
 
     await tg_app.initialize()
     await tg_app.start()
@@ -1092,7 +1379,7 @@ async def main_async():
     _app = tg_app
 
     asyncio.create_task(check_exit_conditions())
-    logger.info("Telegram bot ready. Commands: /scan /open <n|ticker> /close <id|ticker> /roi [x] /status")
+    logger.info("Telegram bot ready. Commands: /scan /open <n|ticker> /close <id|ticker> /roi [x] /status /list")
 
     try:
         await asyncio.Event().wait()

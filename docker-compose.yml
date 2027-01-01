@@ -3,7 +3,7 @@ services:
   opencode-server:
     build:
       context: .
-      dockerfile: Dockerfile.opencode
+      dockerfile: servers/opencode/Dockerfile
     container_name: opencode-mcp
     ports:
       - "127.0.0.1:4096:4096"
@@ -15,21 +15,44 @@ services:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
 
+  # Kilo server: same role as opencode-server, but powered by kilo.
+  kilo-server:
+    build:
+      context: .
+      dockerfile: servers/kilo/Dockerfile
+    container_name: kilo-server
+    ports:
+      - "127.0.0.1:4097:4097"
+    environment:
+      MCP_SERVER_URL: ${MCP_SERVER_URL:-http://host.docker.internal:3607/mcp}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
   # Kraken app: Telegram bot + Flask dashboard.
   app:
     build:
       context: .
-      dockerfile: Dockerfile.app
+      dockerfile: app/Dockerfile
     container_name: kraken-app
     depends_on:
       - opencode-server
+      - kilo-server
     ports:
       - "5002:5002"
     env_file:
       - .env
     environment:
       OPENCODE_SERVER_URL: http://opencode-server:4096
-      OPENCODE_MODEL: ${OPENCODE_MODEL:-claude-sonnet-4-5}
+      KILO_SERVER_URL: http://kilo-server:4097
+      OPENCODE_MODEL: ${OPENCODE_MODEL:-opencode/nemotron-3.5-super-vl-free}
+      KILO_MODEL: ${KILO_MODEL:-nvidia/nemotron-3.5-super-vl:free}
+      TELEGRAM_PROXY: ${TELEGRAM_PROXY:-}
       FLASK_HOST: 0.0.0.0
       FLASK_PORT: 5002
+    # Required on Linux so the container can reach services on the host
+    # (e.g. a local proxy for Telegram API, or host.docker.internal endpoints).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: unless-stopped

@@ -10,6 +10,16 @@ cat > "$CONFIG_DIR/opencode.jsonc" <<EOF
   "permission": {
     "*": "allow"
   },
+  "plugins": [
+    "@dietrichgebert/ponytail",
+    "context-mode",
+    "opencode-fast-apply",
+    "opencode-snip@latest",
+    "envsitter-guard@latest",
+    "@codemem/opencode-plugin",
+    "@slkiser/opencode-quota",
+    "opencode-review"
+  ],
   "mcp": {
     "opencode-macro": {
       "type": "remote",

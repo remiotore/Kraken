@@ -3,3 +3,6 @@ python-telegram-bot>=21.0
 ccxt>=4.2.0
 flask>=3.0.0
 werkzeug>=3.0.0
+httpx
+numpy
+ta-lib

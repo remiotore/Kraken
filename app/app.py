@@ -2,18 +2,21 @@ import asyncio
 import httpx
 import json
 import logging
+import math
 import os
 import re
 import sys
 import threading
+import time
 import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
-from statistics import mean, stdev
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import ccxt
-from flask import Flask, jsonify, render_template_string
+import numpy as np
+import talib
+from flask import Flask, jsonify, render_template_string, request
 from opencode_agent_sdk import SDKClient, AgentOptions
 from telegram import Update
 from telegram.ext import (
@@ -27,19 +30,33 @@ from telegram.ext import (
 # =========================
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "YOUR_TOKEN_HERE")
 TELEGRAM_CHAT_ID = int(os.getenv("TELEGRAM_CHAT_ID", "0"))
+TELEGRAM_PROXY = os.getenv("TELEGRAM_PROXY", "")
 
 OPENCODE_SERVER_URL = os.getenv("OPENCODE_SERVER_URL", "http://localhost:54321")
+KILO_SERVER_URL = os.getenv("KILO_SERVER_URL", "http://localhost:4097")
 MCP_SERVER_NAME = "opencode-macro"
 MCP_TOOL_NAME = "run_macro_strategy"
-OPENCODE_MODEL = os.getenv("OPENCODE_MODEL", "claude-sonnet-4-5")
+OPENCODE_MODEL = os.getenv("OPENCODE_MODEL", "opencode/nemotron-3.5-super-vl-free")
+KILO_MODEL = os.getenv("KILO_MODEL", "nvidia/nemotron-3.5-super-vl:free")
+OPENCODE_MODELS_URL = "https://opencode.ai/inference/v1/models"
+KILO_MODELS_URL = "https://ai-gateway.kilo.ai/api/v1/models"
+
+MCP_SERVERS = {
+    "opencode": {"url": OPENCODE_SERVER_URL, "model": OPENCODE_MODEL},
+    "kilo": {"url": KILO_SERVER_URL, "model": KILO_MODEL},
+}
+MCP_DEFAULTS = {name: cfg["model"] for name, cfg in MCP_SERVERS.items()}
+MCP_ACTIVE = "kilo"
+_model_menu: List[Dict[str, str]] = []
 
 TRADES_FILE = Path("trades.json")
+TRADES_TMP = Path("trades.json.tmp")
 MONITOR_INTERVAL_SECONDS = 10
 TRADE_SIZE_USD = float(os.getenv("TRADE_SIZE_USD", "100"))
 
-# Market data + indicators
+# Market data + indicators (only the two timeframes the pipeline uses)
 DATA_DIR = Path("market_data")
-TIMEFRAMES = ["1h", "4h", "1d"]
+TIMEFRAMES = ["1h", "1d"]
 OHLCV_LIMIT = 200
 INDICATOR_TF = "1h"
 
@@ -48,6 +65,9 @@ MACRO_TF = "1d"        # macro context / EMA200
 TIMING_TF = "1h"       # entry timing / RSI / ATR
 SCORE_THRESHOLD = float(os.getenv("SCORE_THRESHOLD", "60"))
 TOP_N = int(os.getenv("TOP_N", "5"))
+
+MCP_TIMEOUT_SECONDS = float(os.getenv("MCP_TIMEOUT_SECONDS", "120"))
+MCP_EXIT_COOLDOWN_SECONDS = float(os.getenv("MCP_EXIT_COOLDOWN_SECONDS", "60"))
 
 # Kraken
 KRAKEN_API_KEY = os.getenv("KRAKEN_API_KEY", "")
@@ -102,6 +122,7 @@ logger = logging.getLogger("macro-trader")
 
 _app: Optional[Application] = None
 _trades_lock = threading.Lock()
+_mcp_exit_last_check: Dict[int, float] = {}
 
 # =========================
 # KRAKEN UNIVERSE (spot + futures)
@@ -280,7 +301,7 @@ class KrakenUniverse:
         cmd_str = fmt(self.commodities_futures, 20)
         idx_str = fmt(self.indices_futures, 10)
 
-        return f"""Act as a global macro strategist. Read news from the last 24h in multiple languages (English, Spanish, Chinese, Japanese, Russian, Arabic) and detect events that move markets.
+        return f"""Act as a global macro strategist. Read news from the last 30 days in multiple languages (English, Spanish, Chinese, Japanese, Russian, Arabic) and detect events that move markets.
 
 ## Tickers AVAILABLE on Kraken (you can only choose from this list)
 
@@ -315,6 +336,7 @@ Rules:
 - Deterministic exit = objective and verifiable condition to close (e.g. "close if it loses X", "close when data Y is published", "close if spread Z crosses W", "close after N days"). No "when convenient".
 - Maximum 10 rows. If there is no clear edge, say so.
 - Cite source and date of each news item. If data is missing, write "insufficient".
+- After the table, output ONE summary line per news item in CSV form: "datetime|frase resumen" (single line each, no header). Include current and prior news up to 30 days old.
 - Not financial advice.
 
 Conditions may be deterministic (stoploss, trailing, etc) and conditions that are in turn executed via MCP (The minister of country X has said..., the IMF has predicted...)."""
@@ -325,18 +347,31 @@ universe = KrakenUniverse()
 # =========================
 # TRADES (JSON)
 # =========================
-def load_trades() -> List[Dict[str, Any]]:
-    with _trades_lock:
-        if not TRADES_FILE.exists():
-            return []
+def _read_trades_file() -> List[Dict[str, Any]]:
+    if not TRADES_FILE.exists():
+        return []
+    try:
         with TRADES_FILE.open("r", encoding="utf-8") as f:
             return json.load(f)
+    except (json.JSONDecodeError, OSError):
+        logger.warning("trades.json unreadable, starting empty")
+        return []
+
+
+def _write_trades_file(trades: List[Dict[str, Any]]) -> None:
+    with TRADES_TMP.open("w", encoding="utf-8") as f:
+        json.dump(trades, f, ensure_ascii=False, indent=2)
+    os.replace(TRADES_TMP, TRADES_FILE)
+
+
+def load_trades() -> List[Dict[str, Any]]:
+    with _trades_lock:
+        return _read_trades_file()
 
 
 def save_trades(trades: List[Dict[str, Any]]) -> None:
     with _trades_lock:
-        with TRADES_FILE.open("w", encoding="utf-8") as f:
-            json.dump(trades, f, ensure_ascii=False, indent=2)
+        _write_trades_file(trades)
 
 
 def next_trade_id(trades: List[Dict[str, Any]]) -> int:
@@ -363,13 +398,13 @@ class KrakenRouter:
             logger.warning("get_price(%s → %s/%s): %s", ticker, venue, symbol, e)
             return None
 
-    def get_history(self, ticker: str, limit: int = 168) -> List[Dict[str, Any]]:
+    def get_history(self, ticker: str, timeframe: str = "1h", limit: int = 200) -> List[Dict[str, Any]]:
         resolved = universe.resolve(ticker)
         if resolved is None:
             return []
         venue, symbol = resolved
         try:
-            ohlcv = self.get_exchange(venue).fetch_ohlcv(symbol, "1h", limit=limit)
+            ohlcv = self.get_exchange(venue).fetch_ohlcv(symbol, timeframe, limit=limit)
             return [{"t": int(ts), "close": float(c)} for ts, o, h, l, c, v in ohlcv]
         except Exception as e:
             logger.warning("get_history(%s): %s", ticker, e)
@@ -418,58 +453,65 @@ class KrakenRouter:
 
 
 # =========================
-# MARKET DATA DOWNLOAD + INDICATORS (stdlib; swap in ta-lib when available)
+# MARKET DATA DOWNLOAD + INDICATORS (ta-lib)
 # =========================
-def _rsi(closes: List[float], period: int = 14) -> Optional[float]:
-    if len(closes) < period + 1:
+def _clean(value: Any) -> Optional[float]:
+    """Convierte un valor (posiblemente NaN) de ta-lib/numpy a float o None."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
         return None
-    gains: List[float] = []
-    losses: List[float] = []
-    for i in range(1, len(closes)):
-        change = closes[i] - closes[i - 1]
-        gains.append(max(change, 0.0))
-        losses.append(max(-change, 0.0))
-    avg_gain = mean(gains[-period:])
-    avg_loss = mean(losses[-period:])
-    if avg_loss == 0:
-        return 100.0
-    rs = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + rs))
-
-
-def _ema(values: List[float], period: int) -> Optional[float]:
-    if len(values) < period:
-        return None
-    k = 2.0 / (period + 1.0)
-    ema = mean(values[:period])
-    for v in values[period:]:
-        ema = v * k + ema * (1.0 - k)
-    return ema
-
-
-def _atr(highs: List[float], lows: List[float], closes: List[float], period: int = 14) -> Optional[float]:
-    if len(closes) < period + 1:
-        return None
-    trs: List[float] = []
-    for i in range(1, len(closes)):
-        trs.append(max(
-            highs[i] - lows[i],
-            abs(highs[i] - closes[i - 1]),
-            abs(lows[i] - closes[i - 1]),
-        ))
-    return mean(trs[-period:])
+    return f if math.isfinite(f) else None
 
 
 def _indicators(closes: List[float], highs: Optional[List[float]] = None, lows: Optional[List[float]] = None, volumes: Optional[List[float]] = None) -> Dict[str, Optional[float]]:
     # Orthogonal base set: trend (EMA50/EMA200), momentum (RSI), volatility (ATR), volume.
-    # SMA, ROC and dispersion duplicates are NOT sent to the MCP; they live only as optional
-    # diagnosis if someone re-adds them later. The MCP never decides on them.
-    return {
-        "ema50": _ema(closes, 50),
-        "ema200": _ema(closes, 200),
-        "rsi14": _rsi(closes),
-        "atr14": _atr(highs, lows, closes) if highs is not None and lows is not None else None,
+    # Calculado con ta-lib. SMA, ROC y dispersión duplicados NO se envían al MCP.
+    c = np.asarray(closes, dtype="float64")
+    result: Dict[str, Optional[float]] = {
+        "ema50": _clean(talib.EMA(c, timeperiod=50)[-1]) if len(c) >= 50 else None,
+        "ema200": _clean(talib.EMA(c, timeperiod=200)[-1]) if len(c) >= 200 else None,
+        "rsi14": _clean(talib.RSI(c, timeperiod=14)[-1]) if len(c) >= 15 else None,
         "volume": float(volumes[-1]) if volumes else None,
+    }
+    if highs is not None and lows is not None and len(c) >= 15:
+        h = np.asarray(highs, dtype="float64")
+        l = np.asarray(lows, dtype="float64")
+        result["atr14"] = _clean(talib.ATR(h, l, c, timeperiod=14)[-1])
+    else:
+        result["atr14"] = None
+    return result
+
+
+def _ticker_stats(ohlcv: List[List[float]]) -> Dict[str, Optional[float]]:
+    """Calcula stats de precio a partir de OHLCV: cambio 24h, 7d, volatilidad, liquidez."""
+    if not ohlcv or len(ohlcv) < 2:
+        return {"change_24h": None, "change_7d": None, "volatility": None, "avg_volume": None}
+    closes = [float(c[4]) for c in ohlcv]
+    volumes = [float(c[5]) for c in ohlcv]
+    last = closes[-1]
+    # Cambio porcentual vs hace ~24h (24 velas 1h) y ~7d (168 velas 1h)
+    change_24h = None
+    change_7d = None
+    if len(closes) > 24:
+        change_24h = (last - closes[-25]) / closes[-25] * 100.0
+    if len(closes) > 168:
+        change_7d = (last - closes[-169]) / closes[-169] * 100.0
+    # Volatilidad: desviación estándar de retornos porcentuales anualizada (aprox)
+    if len(closes) > 2:
+        rets = [ (closes[i] - closes[i-1]) / closes[i-1] for i in range(1, len(closes)) ]
+        mean_ret = sum(rets) / len(rets)
+        var = sum((r - mean_ret) ** 2 for r in rets) / len(rets)
+        volatility = (var ** 0.5) * 100.0  # %, por vela
+    else:
+        volatility = None
+    avg_volume = sum(volumes) / len(volumes) if volumes else None
+    return {
+        "change_24h": change_24h,
+        "change_7d": change_7d,
+        "volatility": volatility,
+        "avg_volume": avg_volume,
+        "last": last,
     }
 
 
@@ -480,14 +522,14 @@ def _composite_score(ind_daily: Dict[str, Optional[float]], ind_hourly: Dict[str
     h = ind_hourly
 
     # Trend alignment (daily): price vs EMA50/EMA200, must agree with news direction.
-    if d["ema50"] is not None and d["ema200"] is not None and last:
+    if d.get("ema50") is not None and d.get("ema200") is not None and last:
         bull = last > d["ema50"] > d["ema200"]
         bear = last < d["ema50"] < d["ema200"]
         aligned = (direction == "LONG" and bull) or (direction == "SHORT" and bear)
         score += 30 if aligned else (10 if (bull or bear) else 0)
 
     # Momentum (hourly RSI): room to move, not over-extended.
-    rsi = h["rsi14"]
+    rsi = h.get("rsi14")
     if rsi is not None:
         if 40 <= rsi <= 60:
             score += 20
@@ -495,12 +537,12 @@ def _composite_score(ind_daily: Dict[str, Optional[float]], ind_hourly: Dict[str
             score += 10
 
     # Volatility (hourly ATR relative to price): enough move room.
-    atr = h["atr14"]
+    atr = h.get("atr14")
     if atr is not None and last and atr / last > 0.005:
         score += 20
 
     # Volume: last hourly candle traded (liquidity proxy).
-    if h["volume"] is not None and h["volume"] > 0:
+    if h.get("volume") is not None and h["volume"] > 0:
         score += 15
 
     return min(score, 100)
@@ -617,15 +659,24 @@ class OpenCodeMCP:
 
     async def _ensure_client(self) -> SDKClient:
         if self._client is None:
+            server = MCP_SERVERS[MCP_ACTIVE]
             options = AgentOptions(
-                model=OPENCODE_MODEL,
-                server_url=OPENCODE_SERVER_URL,
+                model=server["model"],
+                server_url=server["url"],
                 mcp_servers={MCP_SERVER_NAME: {"enabled": True}},
                 allowed_tools=[f"mcp__{MCP_SERVER_NAME}__{MCP_TOOL_NAME}"],
             )
             self._client = SDKClient(options=options)
             await self._client.connect()
         return self._client
+
+    def switch(self, name: str) -> bool:
+        global MCP_ACTIVE
+        if name not in MCP_SERVERS:
+            return False
+        MCP_ACTIVE = name
+        self._client = None
+        return True
 
     async def _collect(self, client: SDKClient) -> str:
         chunks: List[str] = []
@@ -637,18 +688,22 @@ class OpenCodeMCP:
         return "".join(chunks)
 
     async def _run(self, prompt: str) -> str:
-        try:
-            client = await self._ensure_client()
-            await client.query(prompt)
-            return await self._collect(client)
-        except httpx.ConnectError:
-            # The keep-alive connection to the OpenCode server went stale
-            # (for example after a long market-data download). Drop the
-            # cached client and retry once on a fresh connection.
-            self._client = None
-            client = await self._ensure_client()
-            await client.query(prompt)
-            return await self._collect(client)
+        last_error = None
+        for attempt in range(2):
+            try:
+                client = await self._ensure_client()
+                await asyncio.wait_for(client.query(prompt), timeout=MCP_TIMEOUT_SECONDS)
+                return await asyncio.wait_for(self._collect(client), timeout=MCP_TIMEOUT_SECONDS)
+            except (httpx.ConnectError, asyncio.TimeoutError) as e:
+                last_error = e
+                logger.warning("MCP call attempt %d failed: %s", attempt + 1, type(e).__name__)
+                # The keep-alive connection to the OpenCode server went stale
+                # (for example after a long market-data download). Drop the
+                # cached client and retry once on a fresh connection.
+                self._client = None
+        if last_error:
+            raise RuntimeError(f"MCP call failed after 2 attempts: {type(last_error).__name__}")
+        raise RuntimeError("MCP call failed")
 
     async def run_macro_prompt(self, prompt: str) -> str:
         return await self._run(prompt)
@@ -693,6 +748,14 @@ def _parse_intensity(raw: str) -> int:
     return min(max(raw.count("●"), 0), 5)
 
 
+def _na(value: Any, decimals: Optional[int] = None) -> str:
+    if value is None:
+        return "—"
+    if decimals is not None:
+        return f"{value:.{decimals}f}"
+    return str(value)
+
+
 # =========================
 # OPEN / CLOSE
 # =========================
@@ -700,44 +763,64 @@ async def open_trade_from_row(row: Dict[str, str]) -> Optional[Dict[str, Any]]:
     result = await asyncio.to_thread(router.open_position, row["ticker"], row["direction"], TRADE_SIZE_USD)
     if result is None:
         return None
-    trades = load_trades()
-    trade = {
-        "id": next_trade_id(trades),
-        "ticker": row["ticker"],
-        "direction": row["direction"],
-        "entry_price": result["price"],
-        "entry_time": datetime.utcnow().isoformat(),
-        "size": result.get("size"),
-        "venue": result.get("venue"),
-        "symbol": result.get("symbol"),
-        "paper": result.get("paper", True),
-        "order_id": result.get("order_id"),
-        "exit_condition": row["exit"],
-        "status": "open",
-        "intensity": row["intensity"],
-        "hold": row["hold"],
-    }
-    trades.append(trade)
-    save_trades(trades)
+    resolved = universe.resolve(row["ticker"])
+    venue = resolved[0] if resolved else None
+    with _trades_lock:
+        trades = _read_trades_file()
+        # Refuse to open a duplicate position for the same ticker + venue.
+        if any(
+            t["status"] == "open"
+            and t["ticker"] == row["ticker"]
+            and t.get("venue") == venue
+            for t in trades
+        ):
+            logger.warning("Refusing duplicate open for %s %s", row["ticker"], row["direction"])
+            return None
+        trade = {
+            "id": next_trade_id(trades),
+            "ticker": row["ticker"],
+            "direction": row["direction"],
+            "entry_price": result["price"],
+            "entry_time": datetime.utcnow().isoformat(),
+            "size": result.get("size"),
+            "venue": result.get("venue"),
+            "symbol": result.get("symbol"),
+            "paper": result.get("paper", True),
+            "order_id": result.get("order_id"),
+            "exit_condition": row["exit"],
+            "status": "open",
+            "intensity": row["intensity"],
+            "hold": row["hold"],
+        }
+        trades.append(trade)
+        _write_trades_file(trades)
     logger.info("Trade opened: #%s %s", trade["id"], trade["ticker"])
     return trade
 
 
 async def close_trade(trade_id: int, reason: str = "manual") -> Optional[Dict[str, Any]]:
-    trades = load_trades()
-    for t in trades:
-        if t["id"] == trade_id and t["status"] == "open":
-            result = await asyncio.to_thread(router.close_position, t)
-            if result is None:
-                return None
-            t["exit_price"] = result["price"]
-            t["exit_time"] = datetime.utcnow().isoformat()
-            t["status"] = "closed"
-            t["close_reason"] = reason
-            save_trades(trades)
-            logger.info("Trade closed: #%s %s", t["id"], t["ticker"])
-            return t
-    return None
+    # 1) Find the open trade (read under lock), then do network I/O outside it.
+    with _trades_lock:
+        trades = _read_trades_file()
+        t = next((x for x in trades if x["id"] == trade_id and x["status"] == "open"), None)
+    if t is None:
+        return None
+    result = await asyncio.to_thread(router.close_position, t)
+    if result is None:
+        return None
+    # 2) Re-load fresh and re-apply, so a concurrent close can't be overwritten.
+    with _trades_lock:
+        trades = _read_trades_file()
+        t2 = next((x for x in trades if x["id"] == trade_id and x["status"] == "open"), None)
+        if t2 is None:
+            return None  # already closed by another task
+        t2["exit_price"] = result["price"]
+        t2["exit_time"] = datetime.utcnow().isoformat()
+        t2["status"] = "closed"
+        t2["close_reason"] = reason
+        _write_trades_file(trades)
+    logger.info("Trade closed: #%s %s", t2["id"], t2["ticker"])
+    return t2
 
 
 def _calc_roi(entry: float, exit_price: float, direction: str) -> float:
@@ -794,11 +877,14 @@ async def check_exit_conditions() -> None:
                             close, reason = True, f"Time exit ({delta})"
 
                 if not close and price_level is None and is_time_based_exit(cond) is None:
-                    try:
-                        if await mcp_client.ask_condition(cond):
-                            close, reason = True, "MCP condition met"
-                    except Exception as e:
-                        logger.warning("MCP error: %s", e)
+                    now = time.time()
+                    if now - _mcp_exit_last_check.get(trade["id"], 0.0) >= MCP_EXIT_COOLDOWN_SECONDS:
+                        _mcp_exit_last_check[trade["id"]] = now
+                        try:
+                            if await mcp_client.ask_condition(cond):
+                                close, reason = True, "MCP condition met"
+                        except Exception as e:
+                            logger.warning("MCP error: %s", e)
 
                 if close:
                     await close_trade(trade["id"], reason=reason)
@@ -834,6 +920,9 @@ INTENSITY_ICONS = {0: "0", 1: "●", 2: "●●", 3: "●●●", 4: "●●●�
 WELCOME = (
     "🤖 Macro-trader bot (Kraken).\n"
     "/help — list all commands\n"
+    "/model — list free models per server\n"
+    "/model <n> — select model n\n"
+    "/mcp [opencode|kilo] — switch server\n"
     "/scan — refresh Kraken tickers, compute indicators, and run macro scan\n"
     "/open <n|ticker> — open a scan result immediately\n"
     "/close <id|ticker> — close a trade\n"
@@ -856,6 +945,105 @@ def trade_message(trade: Dict[str, Any]) -> str:
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(WELCOME)
+
+
+async def cmd_mcp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        server = MCP_SERVERS[MCP_ACTIVE]
+        await update.message.reply_text(f"Current model: {server['model']} ({MCP_ACTIVE})")
+        return
+    name = context.args[0].lower()
+    previous = MCP_ACTIVE
+    if mcp_client.switch(name):
+        if name != previous:
+            MCP_SERVERS[name]["model"] = MCP_DEFAULTS[name]
+        server = MCP_SERVERS[MCP_ACTIVE]
+        await update.message.reply_text(f"Current model: {server['model']} ({MCP_ACTIVE})")
+    else:
+        await update.message.reply_text("Usage: /mcp [opencode|kilo]")
+
+
+def _is_free_opencode(model: Dict[str, Any]) -> bool:
+    cost = model.get("cost", {}).get("text", {})
+    return cost.get("input", {}).get("price") == 0 and cost.get("output", {}).get("price") == 0
+
+
+def _is_free_kilo(model: Dict[str, Any]) -> bool:
+    if model.get("isFree"):
+        return True
+    pricing = model.get("pricing", {})
+    return pricing.get("prompt") in ("0", "0.0") and pricing.get("completion") in ("0", "0.0")
+
+
+async def _build_model_menu() -> List[Dict[str, str]]:
+    menu: List[Dict[str, str]] = []
+    sources = (
+        ("opencode", OPENCODE_MODELS_URL, _is_free_opencode),
+        ("kilo", KILO_MODELS_URL, _is_free_kilo),
+    )
+    for server, url, is_free in sources:
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                resp = await client.get(url)
+                resp.raise_for_status()
+                models = resp.json().get("data", [])
+            for model in models:
+                if is_free(model):
+                    model_id = model["id"]
+                    if server == "opencode" and not model_id.startswith("opencode/"):
+                        model_id = f"opencode/{model_id}"
+                    menu.append({
+                        "server": server,
+                        "model": model_id,
+                        "label": model.get("name") or model["id"],
+                    })
+        except Exception as e:
+            logger.warning("Could not fetch %s models: %s", server, e)
+    return menu
+
+
+def _format_model_menu(menu: List[Dict[str, str]]) -> str:
+    lines = ["Available free models:"]
+    last_server = None
+    current = MCP_SERVERS[MCP_ACTIVE]["model"]
+    for i, entry in enumerate(menu, 1):
+        if entry["server"] != last_server:
+            lines.append(f"\n[{entry['server']}]")
+            last_server = entry["server"]
+        marker = "  (current)" if entry["server"] == MCP_ACTIVE and entry["model"] == current else ""
+        lines.append(f"{i}. {entry['label']} - {entry['model']}{marker}")
+    return "\n".join(lines)
+
+
+async def _reply_long(update: Update, text: str) -> None:
+    for start in range(0, len(text), 4000):
+        await update.message.reply_text(text[start:start + 4000])
+
+
+async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global _model_menu
+    if not context.args:
+        if not _model_menu:
+            _model_menu = await _build_model_menu()
+        if not _model_menu:
+            await update.message.reply_text("Could not fetch the model list.")
+            return
+        await _reply_long(update, _format_model_menu(_model_menu))
+        return
+    try:
+        index = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("Usage: /model [number]")
+        return
+    if not _model_menu:
+        _model_menu = await _build_model_menu()
+    if index < 1 or index > len(_model_menu):
+        await update.message.reply_text(f"Invalid number. Use /model to see the list (1-{len(_model_menu)}).")
+        return
+    entry = _model_menu[index - 1]
+    MCP_SERVERS[entry["server"]]["model"] = entry["model"]
+    mcp_client.switch(entry["server"])
+    await update.message.reply_text(f"Current model: {entry['model']} ({entry['server']})")
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -900,19 +1088,27 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         # 1) Refresh Kraken universe
         await asyncio.to_thread(universe.refresh)
+        await update.message.reply_text(
+            f"📦 Universo Kraken cargado: {len(universe.all_symbols)} símbolos (spot + futuros)."
+        )
 
         # Phase 1: MCP filters tickers affected by recent news (no price data).
         prompt = universe.build_prompt()
+        await update.message.reply_text(
+            "📤 Preguntando al MCP qué tickers están afectados por noticias recientes "
+            "(solo lista de tickers, sin precios)…"
+        )
         raw = await mcp_client.run_macro_prompt(prompt)
         rows = parse_macro_table(raw)
 
         if not rows:
             LAST_SCAN.clear()
-            await update.message.reply_text("⚠️ No tickers affected by recent news.")
+            await update.message.reply_text("⚠️ El MCP no devolvió ningún ticker afectado por noticias.")
             return
 
         # Keep only candidates that resolve on Kraken (existence + venue).
         news: Dict[str, Dict[str, str]] = {r["ticker"]: r for r in rows}
+        mcp_tickers = ", ".join(sorted(news.keys()))
         candidates: List[str] = []
         resolved: Dict[str, Tuple[str, str]] = {}
         for ticker, r in news.items():
@@ -923,8 +1119,14 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             candidates.append(ticker)
         if not candidates:
             LAST_SCAN.clear()
-            await update.message.reply_text("⚠️ No tradeable tickers affected by news.")
+            await update.message.reply_text(
+                f"⚠️ El MCP sugirió {len(news)} ticker(es) ({mcp_tickers}) pero ninguno se resolvió en Kraken."
+            )
             return
+        await update.message.reply_text(
+            f"✅ MCP devolvió {len(news)} ticker(es) afectados por noticias; "
+            f"{len(candidates)} se resolvieron en Kraken."
+        )
 
         # Phase 2: download OHLCV for macro + timing timeframes only, score, rank, top-N.
         await update.message.reply_text(f"📊 Phase 2/3: scoring {len(candidates)} candidate(s)…")
@@ -952,20 +1154,40 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await update.message.reply_text("⚠️ No candidates with usable market data.")
             return
 
-        # MCP once on the top-N, with base indicators as optional diagnosis only (not decision input).
-        diag_lines = [data.summary_for(s["ticker"], TIMING_TF) for s in top]
+        # Deterministic filter: score >= threshold.
+        passed = [s for s in top if s["score"] >= SCORE_THRESHOLD]
+        if not passed:
+            top_summary = ", ".join(f"{s['ticker']}({s['score']})" for s in top)
+            LAST_SCAN.clear()
+            await update.message.reply_text(
+                f"⚠️ Ninguno superó el umbral (score ≥ {SCORE_THRESHOLD:.0f}). "
+                f"Top calculado: {top_summary}"
+            )
+            return
+        passed_summary = ", ".join(f"{s['ticker']}({s['score']})" for s in passed)
+        await update.message.reply_text(
+            f"📈 {len(passed)} de {len(top)} pasaron el umbral (score ≥ {SCORE_THRESHOLD:.0f}): {passed_summary}"
+        )
+
+        # MCP once on the passed candidates, with base indicators as optional diagnosis only (not decision input).
+        diag_lines = [data.summary_for(s["ticker"], TIMING_TF) for s in passed]
         prompt = universe.build_prompt()
         prompt += "\n\n## Diagnosis (reference only — not a decision input)\n" + "\n".join(diag_lines)
         logger.info("Macro prompt built (%d chars)", len(prompt))
+        await update.message.reply_text(
+            f"🔍 Validando con MCP (diagnóstico solo, no decisión) sobre {len(passed)} ticker(es)…"
+        )
         raw = await mcp_client.run_macro_prompt(prompt)
         mcp_rows = parse_macro_table(raw)
         mcp_dir = {r["ticker"]: r for r in mcp_rows}
+        mcp_tickers_validated = ", ".join(sorted(mcp_dir.keys())) if mcp_dir else "ninguno"
+        await update.message.reply_text(
+            f"🧠 MCP respondió para: {mcp_tickers_validated}"
+        )
 
-        # Phase 3: deterministic execution rule (score threshold + liquidity). No MCP call.
+        # Valid rows: direction/intensity/hold/exit from MCP if available, else from news.
         valid_rows: List[Dict[str, str]] = []
-        for s in top:
-            if s["score"] < SCORE_THRESHOLD:
-                continue
+        for s in passed:
             mcp = mcp_dir.get(s["ticker"])
             valid_rows.append({
                 "ticker": s["ticker"],
@@ -974,11 +1196,6 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "hold": mcp["hold"] if mcp else "",
                 "exit": mcp["exit"] if mcp else s["exit"],
             })
-
-        if not valid_rows:
-            LAST_SCAN.clear()
-            await update.message.reply_text(f"⚠️ No candidates passed the score threshold ({SCORE_THRESHOLD:.0f}).")
-            return
 
         LAST_SCAN.clear()
         LAST_SCAN.extend(valid_rows)
@@ -989,7 +1206,7 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
     except Exception as e:
         logger.exception("scan error: %s", e)
-        await update.message.reply_text(f"❌ Error: {e}")
+        await update.message.reply_text(f"❌ Error: {str(e) or type(e).__name__}")
 
 
 async def cmd_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1056,8 +1273,12 @@ async def cmd_close(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def _trade_matches(trade: Dict[str, Any], query: str) -> bool:
-    resolved = universe.resolve(query)
-    return resolved is not None and universe.resolve(trade["ticker"]) == resolved
+    # Exact ticker string match first so trades can be managed during Kraken outages.
+    if trade["ticker"] == query:
+        return True
+    resolved_query = universe.resolve(query)
+    resolved_trade = universe.resolve(trade["ticker"])
+    return resolved_query is not None and resolved_trade == resolved_query
 
 
 async def _trade_roi_line(trade: Dict[str, Any]) -> str:
@@ -1133,9 +1354,17 @@ INDEX_HTML = r"""
     .paper { color:#f0a800; font-size:12px; }
     .real { color:#58a6ff; font-size:12px; }
     .charts { display:grid; grid-template-columns:repeat(auto-fill,minmax(450px,1fr)); gap:20px; }
-    .chart-card { background:#161b22; border:1px solid #21262d; border-radius:8px; padding:14px; }
+    .chart-card { background:#161b22; border:1px solid #21262d; border-radius:8px; padding:14px; flex:1; min-height: 380px; }
     .chart-card h3 { margin:0 0 8px; font-size:16px; }
     .chart-card .meta { color:#8b949e; font-size:12px; margin-top:8px; }
+    .info-card { background:#161b22; border:1px solid #21262d; border-radius:8px; padding:14px; flex:1; }
+    .info-card h3 { margin:0 0 8px 0; color:#8b949e; font-size:16px; }
+    .info-card .kv { color:#e6e6e6; font-size:13px; line-height:1.6; }
+    .info-card .kv b { color:#8b949e; }
+    .dashboard-grid { display:grid; grid-template-columns: 2fr 1fr; gap:20px; margin-bottom:30px; align-items: start; }
+    @media (max-width: 900px) { .dashboard-grid { grid-template-columns: 1fr; } }
+    .chart-col { display:flex; flex-direction:column; gap:12px; min-height: 520px; }
+    .stats-col { display:flex; flex-direction:column; gap:12px; }
     .btn { background:#238636; color:#fff; border:0; padding:8px 14px; border-radius:6px; cursor:pointer; }
     .btn:hover { background:#2ea043; }
     .pill { display:inline-block; padding:2px 8px; border-radius:12px; background:#21262d; font-size:12px; }
@@ -1146,6 +1375,33 @@ INDEX_HTML = r"""
   <button class="btn" onclick="loadAll()">Refresh</button>
   <span id="last-update" style="color:#8b949e;font-size:12px;margin-left:10px;"></span>
 
+  <div class="dashboard-grid">
+    <div class="chart-col">
+      <h2 style="margin-top:0;color:#8b949e;">Chart</h2>
+      <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:8px 0 12px 0;">
+        <label style="color:#8b949e;font-size:12px;">Ticker <select id="ticker-select"></select></label>
+        <label style="color:#8b949e;font-size:12px;">Timeframe <select id="tf-select"><option value="1h">1h</option><option value="4h">4h</option><option value="1d">1d</option></select></label>
+        <label style="color:#8b949e;font-size:12px;">Barras <select id="limit-select"><option value="100">100</option><option value="200" selected>200</option><option value="500">500</option></select></label>
+        <button class="btn" id="load-chart">Cargar</button>
+        <span id="chart-status" style="color:#8b949e;font-size:12px;margin-left:8px;"></span>
+      </div>
+      <div class="chart-card">
+        <canvas id="main-chart"></canvas>
+      </div>
+    </div>
+
+    <div class="stats-col">
+      <div class="info-card">
+        <h3>Stats del ticker</h3>
+        <div id="ticker-stats" class="kv">Selecciona un ticker</div>
+      </div>
+      <div class="info-card">
+        <h3>Indicators calculados</h3>
+        <div id="ticker-indicators" class="kv">—</div>
+      </div>
+    </div>
+  </div>
+
   <h2>Trades</h2>
   <table id="trades-table">
     <thead><tr>
@@ -1155,165 +1411,206 @@ INDEX_HTML = r"""
     <tbody></tbody>
   </table>
 
-  <h2>Charts per pair</h2>
-  <div class="charts" id="charts"></div>
-
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom"></script>
   <script>
-    const charts = {};
+    const tfSelect = document.getElementById('tf-select');
+    const limitSelect = document.getElementById('limit-select');
+    const tickerSelect = document.getElementById('ticker-select');
+    const loadBtn = document.getElementById('load-chart');
+    const status = document.getElementById('chart-status');
+    const tickerStats = document.getElementById('ticker-stats');
+    const tickerIndicators = document.getElementById('ticker-indicators');
+    let mainChart = null;
 
     function fmt(x) { return x == null ? '—' : Number(x).toFixed(4); }
 
-    async function loadAll() {
+    function escapeHtml(s) {
+      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    async function fillTickers() {
       try {
         const trades = await (await fetch('/api/trades')).json();
-        renderTable(trades);
-        await renderCharts(trades);
-        document.getElementById('last-update').textContent =
-          'Updated: ' + new Date().toLocaleTimeString();
+        const seen = [];
+        for (const t of trades) { if (!seen.includes(t.ticker)) seen.push(t.ticker); }
+        if (!seen.length) seen.push('BTC/USD'); // valor por defecto si no hay trades
+        tickerSelect.innerHTML = seen.map(s => '<option>' + escapeHtml(s) + '</option>').join('');
+        if (seen.length) tickerSelect.value = seen[0];
+        loadTickerInfo(seen[0]);
       } catch (e) {
+        status.textContent = 'No se pudieron cargar tickers';
+      }
+    }
+
+    async function loadTickerInfo(ticker) {
+      // Indicadores + stats calculados SOLO para este ticker (ta-lib), no los 1600 de Kraken.
+      try {
+        const tf = tfSelect.value;
+        const limit = limitSelect.value;
+        const resp = await fetch('/api/indicators/' + encodeURIComponent(ticker) +
+          '?timeframe=' + encodeURIComponent(tf) + '&limit=' + encodeURIComponent(limit));
+        const d = await resp.json();
+        if (d.error) {
+          tickerIndicators.textContent = 'Error: ' + escapeHtml(d.error);
+        } else {
+          const ind = d.indicators || {};
+          const st = d.stats || {};
+          const fmt2 = (x) => x == null ? '—' : Number(x).toFixed(2);
+          const fmt4 = (x) => x == null ? '—' : Number(x).toFixed(4);
+          tickerIndicators.innerHTML =
+            '<b>Ticker:</b> ' + escapeHtml(d.ticker || ticker) + '<br>' +
+            '<b>Close:</b> ' + fmt4(st.last) + '<br>' +
+            '<b>EMA50:</b> ' + fmt4(ind.ema50) + '  <b>EMA200:</b> ' + fmt4(ind.ema200) + '<br>' +
+            '<b>RSI14:</b> ' + fmt2(ind.rsi14) + '  <b>ATR14:</b> ' + fmt4(ind.atr14) + '<br>' +
+            '<b>Volumen:</b> ' + (ind.volume != null ? ind.volume.toFixed(0) : '—');
+        }
+      } catch (e) {
+        tickerIndicators.textContent = 'Error cargando indicators';
+      }
+      // Stats: cambio 24h, 7d, volatilidad, liquidez
+      try {
+        const tf = tfSelect.value;
+        const limit = limitSelect.value;
+        const resp = await fetch('/api/indicators/' + encodeURIComponent(ticker) +
+          '?timeframe=' + encodeURIComponent(tf) + '&limit=' + encodeURIComponent(limit));
+        const d = await resp.json();
+        const st = d.stats || {};
+        const ch24 = st.change_24h != null ? st.change_24h.toFixed(2) + '%' : '—';
+        const ch7d = st.change_7d != null ? st.change_7d.toFixed(2) + '%' : '—';
+        const vol = st.volatility != null ? st.volatility.toFixed(2) + '%' : '—';
+        const liq = st.avg_volume != null ? st.avg_volume.toFixed(0) : '—';
+        // Precio actual desde /api/trades (busca trades abiertos de este ticker)
+        const trades = await (await fetch('/api/trades')).json();
+        const open = trades.find(t => t.ticker === ticker && t.status === 'open');
+        if (open) {
+          const cur = open.current_price != null ? open.current_price : open.entry_price;
+          const roi = open.roi != null ? open.roi.toFixed(2) + '%' : '—';
+          tickerStats.innerHTML =
+            '<b>Ticker:</b> ' + escapeHtml(ticker) + '<br>' +
+            '<b>Status:</b> ' + escapeHtml(open.status) + '<br>' +
+            '<b>Entry:</b> ' + fmt(open.entry_price) + '<br>' +
+            '<b>Current:</b> ' + fmt(cur) + '<br>' +
+            '<b>ROI:</b> <span class="' + (open.roi != null && open.roi >= 0 ? 'pos' : 'neg') + '">' + roi + '</span>' +
+            '<br><b>Cambio 24h:</b> ' + ch24 +
+            '<br><b>Cambio 7d:</b> ' + ch7d +
+            '<br><b>Volatilidad:</b> ' + vol +
+            '<br><b>Liquidez (vol prom):</b> ' + liq;
+        } else {
+          tickerStats.innerHTML =
+            '<b>Ticker:</b> ' + escapeHtml(ticker) + '<br>' +
+            '<b>Sin posición abierta</b><br>' +
+            '<b>Cambio 24h:</b> ' + ch24 +
+            '<br><b>Cambio 7d:</b> ' + ch7d +
+            '<br><b>Volatilidad:</b> ' + vol +
+            '<br><b>Liquidez (vol prom):</b> ' + liq;
+        }
+      } catch (e) {
+        tickerStats.textContent = 'Error cargando stats';
+      }
+    }
+
+    async function loadChart() {
+      const ticker = tickerSelect.value;
+      if (!ticker) { status.textContent = 'Selecciona un ticker'; return; }
+      const tf = tfSelect.value;
+      const limit = limitSelect.value;
+      status.textContent = 'Cargando…';
+      try {
+        const resp = await fetch('/api/history/' + encodeURIComponent(ticker) +
+          '?timeframe=' + encodeURIComponent(tf) + '&limit=' + encodeURIComponent(limit));
+        const hist = await resp.json();
+        drawMainChart(ticker, hist, tf);
+        status.textContent = hist.length + ' barras · ' + tf + ' · ' + new Date().toLocaleTimeString();
+      } catch (e) {
+        status.textContent = 'Error cargando historial';
         console.error(e);
       }
     }
 
-    function renderTable(trades) {
-      const tbody = document.querySelector('#trades-table tbody');
-      tbody.innerHTML = '';
-      for (const t of trades) {
-        const tr = document.createElement('tr');
-        const roiCls = t.roi == null ? '' : (t.roi >= 0 ? 'pos' : 'neg');
-        const price = t.status === 'closed' ? t.exit_price : t.current_price;
-        tr.innerHTML = `
-          <td>${t.id}</td>
-          <td><b>${t.ticker}</b></td>
-          <td class="${t.direction === 'LONG' ? 'long' : 'short'}">${t.direction}</td>
-          <td>${t.venue || '—'}</td>
-          <td>${fmt(t.entry_price)}</td>
-          <td>${fmt(price)}</td>
-          <td class="${roiCls}">${t.roi == null ? '—' : t.roi.toFixed(2) + '%'}</td>
-          <td>${t.status}</td>
-          <td class="${t.paper ? 'paper' : 'real'}">${t.paper ? 'paper' : 'real'}</td>
-          <td>${t.exit_condition || ''}</td>
-        `;
-        tbody.appendChild(tr);
-      }
-    }
-
-    async function renderCharts(trades) {
-      const byTicker = {};
-      for (const t of trades) {
-        (byTicker[t.ticker] = byTicker[t.ticker] || []).push(t);
-      }
-      const container = document.getElementById('charts');
-      const tickers = Object.keys(byTicker);
-
-      for (const existing of Object.keys(charts)) {
-        if (!tickers.includes(existing)) {
-          charts[existing].destroy();
-          delete charts[existing];
-          document.getElementById('card-' + existing)?.remove();
-        }
-      }
-
-      for (const ticker of tickers) {
-        let card = document.getElementById('card-' + ticker);
-        if (!card) {
-          card = document.createElement('div');
-          card.className = 'chart-card';
-          card.id = 'card-' + ticker;
-          card.innerHTML = `<h3>${ticker}</h3>
-            <canvas id="chart-${ticker}" height="200"></canvas>
-            <div class="meta" id="meta-${ticker}"></div>`;
-          container.appendChild(card);
-        }
-        const hist = await (await fetch('/api/history/' + encodeURIComponent(ticker))).json();
-        drawChart(ticker, hist, byTicker[ticker]);
-      }
-    }
-
-    function drawChart(ticker, hist, trades) {
-      const ctx = document.getElementById('chart-' + ticker);
-      const labels = hist.map(p => new Date(p.t).toLocaleString());
-      const data = hist.map(p => p.close);
-
-      const metaEl = document.getElementById('meta-' + ticker);
-      metaEl.innerHTML = trades.map(t => {
-        const tag = t.status === 'closed' ? 'closed' : 'open';
-        const dir = t.direction === 'LONG'
-          ? '<span class="long">LONG</span>'
-          : '<span class="short">SHORT</span>';
-        return `<div><span class="pill">#${t.id}</span> ${dir} @ ${fmt(t.entry_price)} `
-             + `→ ${t.status === 'closed' ? fmt(t.exit_price) : 'live'} (${tag})</div>`;
-      }).join('');
-
-      if (charts[ticker]) charts[ticker].destroy();
-
-      const entryPoints = trades.map(t => ({
-        x: labels[findClosestIdx(hist, new Date(t.entry_time).getTime())],
-        y: t.entry_price,
-      }));
-      const exitPoints = trades
-        .filter(t => t.status === 'closed' && t.exit_time)
-        .map(t => ({
-          x: labels[findClosestIdx(hist, new Date(t.exit_time).getTime())],
-          y: t.exit_price,
-        }));
-
-      charts[ticker] = new Chart(ctx, {
+    function drawMainChart(ticker, hist, tf) {
+      const ctx = document.getElementById('main-chart');
+      if (mainChart) { mainChart.destroy(); mainChart = null; }
+      mainChart = new Chart(ctx, {
         type: 'line',
         data: {
-          labels,
-          datasets: [
-            {
-              label: ticker + ' close',
-              data,
-              borderColor: '#58a6ff',
-              backgroundColor: 'rgba(88,166,255,0.08)',
-              fill: true,
-              tension: 0.2,
-              pointRadius: 0,
-              borderWidth: 2,
-            },
-            {
-              label: 'Entries',
-              type: 'scatter',
-              data: entryPoints,
-              backgroundColor: '#2ecc71',
-              pointRadius: 6,
-              pointHoverRadius: 8,
-            },
-            {
-              label: 'Exits',
-              type: 'scatter',
-              data: exitPoints,
-              backgroundColor: '#e74c3c',
-              pointRadius: 6,
-              pointHoverRadius: 8,
-            },
-          ],
+          labels: hist.map(p => new Date(p.t).toLocaleString()),
+          datasets: [{
+            label: ticker + ' close (' + tf + ')',
+            data: hist.map(p => p.close),
+            borderColor: '#58a6ff',
+            backgroundColor: 'rgba(88,166,255,0.08)',
+            fill: false,
+            tension: 0.2,
+            pointRadius: 0,
+            borderWidth: 2,
+          }]
         },
         options: {
           responsive: true,
           interaction: { mode: 'nearest', intersect: false },
-          plugins: { legend: { labels: { color: '#e6e6e6' } } },
-          scales: {
-            x: { ticks: { color: '#8b949e', maxTicksLimit: 6 } },
-            y: { ticks: { color: '#8b949e' } },
+          plugins: {
+            legend: { labels: { color: '#e6e6e6' } },
+            title: { display: true, text: ticker + ' — ' + tf, color: '#e6e6e6' },
+            zoom: {
+              wheel: { enabled: true },
+              pinch: { enabled: true },
+              drag: { enabled: true, mode: 'x', threshold: 5,
+                backgroundColor: 'rgba(225,225,225,0.1)',
+                borderColor: 'rgba(225,225,225,0.3)', borderWidth: 1 },
+              mode: 'x'
+            }
           },
-        },
+          scales: {
+            x: { ticks: { color: '#8b949e', maxTicksLimit: 8 } },
+            y: { ticks: { color: '#8b949e' } }
+          }
+        }
       });
     }
 
-    function findClosestIdx(hist, targetTs) {
-      let best = 0, bestDiff = Infinity;
-      for (let i = 0; i < hist.length; i++) {
-        const d = Math.abs(hist[i].t - targetTs);
-        if (d < bestDiff) { bestDiff = d; best = i; }
-      }
-      return best;
+    loadBtn.addEventListener('click', loadChart);
+    tickerSelect.addEventListener('change', async () => { loadChart(); loadTickerInfo(tickerSelect.value); });
+    tfSelect.addEventListener('change', loadChart);
+    limitSelect.addEventListener('change', loadChart);
+
+    // Tabla de trades (actualización ligera, separada del chart)
+    async function loadTradesTable() {
+      try {
+        const trades = await (await fetch('/api/trades')).json();
+        const tbody = document.querySelector('#trades-table tbody');
+        tbody.innerHTML = '';
+        for (const t of trades) {
+          const roiCls = t.roi == null ? '' : (t.roi >= 0 ? 'pos' : 'neg');
+          const price = t.status === 'closed' ? t.exit_price : t.current_price;
+          const tr = document.createElement('tr');
+          tr.innerHTML = `
+            <td>${t.id}</td>
+            <td><b>${escapeHtml(t.ticker)}</b></td>
+            <td class="${t.direction === 'LONG' ? 'long' : 'short'}">${escapeHtml(t.direction)}</td>
+            <td>${escapeHtml(String(t.venue || '—'))}</td>
+            <td>${fmt(t.entry_price)}</td>
+            <td>${fmt(price)}</td>
+            <td class="${roiCls}">${t.roi == null ? '—' : t.roi.toFixed(2) + '%'}</td>
+            <td>${escapeHtml(t.status)}</td>
+            <td class="${t.paper ? 'paper' : 'real'}">${t.paper ? 'paper' : 'real'}</td>
+            <td>${escapeHtml(String(t.exit_condition || ''))}</td>
+          `;
+          tbody.appendChild(tr);
+        }
+      } catch (e) { console.error(e); }
     }
 
-    loadAll();
-    setInterval(loadAll, 15000);
+    loadAll = async function() {
+      await loadTradesTable();
+      document.getElementById('last-update').textContent =
+        'Updated: ' + new Date().toLocaleTimeString();
+    };
+
+    fillTickers().then(loadChart);
+    loadTradesTable();
+    setInterval(loadChart, 15000);
+    setInterval(loadTradesTable, 15000);
   </script>
 </body>
 </html>
@@ -1348,12 +1645,48 @@ def api_trades():
 
 @flask_app.route("/api/history/<path:ticker>")
 def api_history(ticker: str):
-    return jsonify(router.get_history(ticker))
+    timeframe = request.args.get("timeframe", "1h")
+    limit = int(request.args.get("limit", "200"))
+    return jsonify(router.get_history(ticker, timeframe=timeframe, limit=limit))
 
 
 @flask_app.route("/api/data/<path:ticker>")
 def api_data(ticker: str):
     return jsonify({"summary": data.summary_for(ticker, INDICATOR_TF)})
+
+
+@flask_app.route("/api/indicators/<path:ticker>")
+def api_indicators(ticker: str):
+    # Descarga SOLO el ticker elegido (no los 1600 de Kraken) y calcula
+    # indicadores + stats bajo demanda con ta-lib.
+    timeframe = request.args.get("timeframe", "1h")
+    limit = int(request.args.get("limit", "200"))
+    try:
+        resolved = universe.resolve(ticker)
+        if resolved is None:
+            return jsonify({"error": f"ticker {ticker} not found on Kraken"}), 404
+        venue, symbol = resolved
+        ex = universe.futures if venue == "futures" else universe.spot
+        ohlcv = ex.fetch_ohlcv(symbol, timeframe, limit=limit)
+        if not ohlcv:
+            return jsonify({"error": "no data"}), 404
+        closes = [float(c[4]) for c in ohlcv]
+        highs = [float(c[2]) for c in ohlcv]
+        lows = [float(c[3]) for c in ohlcv]
+        volumes = [float(c[5]) for c in ohlcv]
+        ind = _indicators(closes, highs, lows, volumes)
+        stats = _ticker_stats(ohlcv)
+        return jsonify({
+            "ticker": ticker,
+            "symbol": symbol,
+            "venue": venue,
+            "timeframe": timeframe,
+            "indicators": ind,
+            "stats": stats,
+        })
+    except Exception as e:
+        logger.exception("indicators failed for %s: %s", ticker, e)
+        return jsonify({"status": "error", "error": str(e)}), 500
 
 
 @flask_app.route("/api/data/all")
@@ -1388,27 +1721,54 @@ async def _preload_market_data() -> None:
         logger.exception("background market data preload failed")
 
 
+async def _telegram_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log y notifica errores de Telegram (incluido NetworkError si la API no responde)."""
+    err = context.error
+    logger.exception("Telegram error: %s", err)
+    # Si hay un update con mensaje, intenta avisar al usuario
+    if hasattr(update, "message") and update.message:
+        try:
+            await update.message.reply_text(
+                f"❌ Error de Telegram: {type(err).__name__}. "
+                f"¿Está la API de Telegram alcanzable desde este contenedor?"
+            )
+        except Exception:
+            pass  # Si no podemos enviar, nada más que hacer
+
+
 async def main_async():
     global _app
     # Preload Kraken universe at startup
     await asyncio.to_thread(universe.refresh)
 
-    tg_app = Application.builder().token(TELEGRAM_TOKEN).build()
+    builder = Application.builder().token(TELEGRAM_TOKEN)
+    if TELEGRAM_PROXY:
+        builder = builder.proxy(TELEGRAM_PROXY)
+    tg_app = builder.build()
     tg_app.add_handler(CommandHandler("help", cmd_help))
+    tg_app.add_handler(CommandHandler("mcp", cmd_mcp))
     tg_app.add_handler(CommandHandler("status", cmd_status))
     tg_app.add_handler(CommandHandler("open", cmd_open))
     tg_app.add_handler(CommandHandler("close", cmd_close))
     tg_app.add_handler(CommandHandler("scan", cmd_scan))
     tg_app.add_handler(CommandHandler("roi", cmd_roi))
     tg_app.add_handler(CommandHandler("list", cmd_list))
+    tg_app.add_error_handler(_telegram_error_handler)
 
     await tg_app.initialize()
     await tg_app.start()
     await tg_app.updater.start_polling()
     _app = tg_app
 
+    # Send /help (WELCOME) message on bot start
+    if TELEGRAM_CHAT_ID:
+        try:
+            await tg_app.bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=WELCOME)
+        except Exception as e:
+            logger.warning("Could not send startup help message: %s", e)
+
     asyncio.create_task(check_exit_conditions())
-    logger.info("Telegram bot ready. Commands: /help /scan /open <n|ticker> /close <id|ticker> /roi [x] /status /list")
+    logger.info("Telegram bot ready. Commands: /help /model /mcp /scan /open <n|ticker> /close <id|ticker> /roi [x] /status /list")
 
     # Preload market data after the bot is pollable; otherwise /help is unreachable for minutes.
     asyncio.create_task(_preload_market_data())

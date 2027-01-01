@@ -48,6 +48,8 @@ services:
       KILO_SERVER_URL: http://kilo-server:4097
       OPENCODE_MODEL: ${OPENCODE_MODEL:-opencode/nemotron-3.5-super-vl-free}
       KILO_MODEL: ${KILO_MODEL:-nvidia/nemotron-3.5-super-vl:free}
+      NEWS_CACHE_PATH: /app/data/news_cache.json
+      CHROMADB_PATH: /app/data/chroma
       TELEGRAM_PROXY: ${TELEGRAM_PROXY:-}
       FLASK_HOST: 0.0.0.0
       FLASK_PORT: 5002
@@ -55,4 +57,9 @@ services:
     # (e.g. a local proxy for Telegram API, or host.docker.internal endpoints).
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    volumes:
+      - app-data:/app/data
     restart: unless-stopped
+
+volumes:
+  app-data:

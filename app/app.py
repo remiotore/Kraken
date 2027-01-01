@@ -17,6 +17,7 @@ import ccxt
 import numpy as np
 import talib
 from flask import Flask, jsonify, render_template_string, request
+from news_pipeline import NewsPipeline
 from opencode_agent_sdk import SDKClient, AgentOptions
 from telegram import Update
 from telegram.ext import (
@@ -150,6 +151,7 @@ class KrakenUniverse:
     FOREX_BASES = {"EUR", "GBP", "CHF", "AUD", "JPY", "CAD", "NZD", "SEK", "NOK"}
     COMMODITY_BASES = {"XAU", "XAG", "WTI", "USOIL", "NG", "XPT", "XPD"}
     INDEX_BASES = {"SPX", "NDX", "US500", "US100", "NAS100", "SP500"}
+    SPOT_QUOTE_RANK = {"USD": 0, "USDT": 1, "USDC": 2, "EUR": 3}
 
     def __init__(self):
         params: Dict[str, Any] = {"enableRateLimit": True}
@@ -180,7 +182,7 @@ class KrakenUniverse:
         self._build_categories()
         self._loaded = True
         logger.info(
-            "Kraken universe: %d spot, %d futures | crypto=%d xStocks=%d "
+            "Kraken markets: %d spot, %d futures | main: crypto=%d xStocks=%d "
             "forex=%d commodities=%d indices=%d",
             len(self.spot_markets), len(self.futures_markets),
             len(self.crypto_spot), len(self.xstocks_spot) + len(self.xstocks_futures),
@@ -192,11 +194,12 @@ class KrakenUniverse:
             self.refresh()
 
     def _is_xstock(self, base: str, quote: str) -> bool:
-        if quote != "USD":
-            return False
-        if base in self.XSTOCK_KNOWN:
-            return True
-        return len(base) >= 3 and base.endswith("X") and base.isupper()
+        return quote == "USD" and base in self.XSTOCK_KNOWN
+
+    def _consider(self, store: Dict[str, Tuple[str, str]], base: str, sym: str, quote: str) -> None:
+        prev = store.get(base)
+        if prev is None or self.SPOT_QUOTE_RANK[quote] < self.SPOT_QUOTE_RANK[prev[1]]:
+            store[base] = (sym, quote)
 
     def _build_categories(self) -> None:
         self.crypto_spot.clear()
@@ -208,18 +211,22 @@ class KrakenUniverse:
         self.all_symbols.clear()
 
         # --- Spot ---
+        best_xstock: Dict[str, Tuple[str, str]] = {}
+        best_crypto: Dict[str, Tuple[str, str]] = {}
         for sym, m in self.spot_markets.items():
             if not m.get("spot"):
                 continue
             base = (m.get("base") or "").upper()
             quote = (m.get("quote") or "").upper()
-            if quote not in {"USD", "USDT", "USDC", "EUR"}:
+            if quote not in self.SPOT_QUOTE_RANK:
                 continue
-            self.all_symbols.add(sym)
             if self._is_xstock(base, quote):
-                self.xstocks_spot.append(sym)
+                self._consider(best_xstock, base, sym, quote)
             elif base in self.CRYPTO_MAJORS:
-                self.crypto_spot.append(sym)
+                self._consider(best_crypto, base, sym, quote)
+
+        self.xstocks_spot.extend(sym for sym, _ in best_xstock.values())
+        self.crypto_spot.extend(sym for sym, _ in best_crypto.values())
 
         # --- Futures ---
         for sym, m in self.futures_markets.items():
@@ -229,7 +236,6 @@ class KrakenUniverse:
             quote = (m.get("quote") or "").upper()
             if quote not in {"USD"}:
                 continue
-            self.all_symbols.add(sym)
             if self._is_xstock(base, quote):
                 self.xstocks_futures.append(sym)
             elif base in self.FOREX_BASES:
@@ -242,6 +248,11 @@ class KrakenUniverse:
         for lst in (self.crypto_spot, self.xstocks_spot, self.xstocks_futures,
                     self.forex_futures, self.commodities_futures, self.indices_futures):
             lst.sort()
+
+        self.all_symbols = set()
+        for lst in (self.crypto_spot, self.xstocks_spot, self.xstocks_futures,
+                    self.forex_futures, self.commodities_futures, self.indices_futures):
+            self.all_symbols.update(lst)
 
     def resolve(self, ticker: str) -> Optional[Tuple[str, str]]:
         """
@@ -689,6 +700,8 @@ class OpenCodeMCP:
 
     async def _run(self, prompt: str) -> str:
         last_error = None
+        preview = prompt if len(prompt) <= 4000 else prompt[:4000] + "…"
+        logger.info("MCP request payload (%d chars): %s", len(prompt), preview)
         for attempt in range(2):
             try:
                 client = await self._ensure_client()
@@ -716,6 +729,7 @@ class OpenCodeMCP:
 
 
 mcp_client = OpenCodeMCP()
+news_pipeline = NewsPipeline()
 
 # =========================
 # TABLE PARSER
@@ -920,7 +934,6 @@ INTENSITY_ICONS = {0: "0", 1: "●", 2: "●●", 3: "●●●", 4: "●●●�
 WELCOME = (
     "🤖 Macro-trader bot (Kraken).\n"
     "/help — list all commands\n"
-    "/model — list free models per server\n"
     "/model <n> — select model n\n"
     "/mcp [opencode|kilo] — switch server\n"
     "/scan — refresh Kraken tickers, compute indicators, and run macro scan\n"
@@ -928,7 +941,7 @@ WELCOME = (
     "/close <id|ticker> — close a trade\n"
     "/roi [id|ticker] — ROI for a trade or all open trades\n"
     "/status — open trades and ROI\n"
-    "/list — tradeable tickers on Kraken\n"
+    "/list — main Kraken tickers\n"
     f"🌐 Dashboard: http://127.0.0.1:{FLASK_PORT}/"
 )
 
@@ -1002,43 +1015,23 @@ async def _build_model_menu() -> List[Dict[str, str]]:
     return menu
 
 
-def _format_model_menu(menu: List[Dict[str, str]]) -> str:
-    lines = ["Available free models:"]
-    last_server = None
-    current = MCP_SERVERS[MCP_ACTIVE]["model"]
-    for i, entry in enumerate(menu, 1):
-        if entry["server"] != last_server:
-            lines.append(f"\n[{entry['server']}]")
-            last_server = entry["server"]
-        marker = "  (current)" if entry["server"] == MCP_ACTIVE and entry["model"] == current else ""
-        lines.append(f"{i}. {entry['label']} - {entry['model']}{marker}")
-    return "\n".join(lines)
-
-
-async def _reply_long(update: Update, text: str) -> None:
-    for start in range(0, len(text), 4000):
-        await update.message.reply_text(text[start:start + 4000])
-
-
 async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     global _model_menu
     if not context.args:
-        if not _model_menu:
-            _model_menu = await _build_model_menu()
-        if not _model_menu:
-            await update.message.reply_text("Could not fetch the model list.")
-            return
-        await _reply_long(update, _format_model_menu(_model_menu))
+        await update.message.reply_text("Usage: /model <n> — select model n")
         return
     try:
         index = int(context.args[0])
     except ValueError:
-        await update.message.reply_text("Usage: /model [number]")
+        await update.message.reply_text("Usage: /model <n> — select model n")
         return
     if not _model_menu:
         _model_menu = await _build_model_menu()
+    if not _model_menu:
+        await update.message.reply_text("Could not fetch the model list.")
+        return
     if index < 1 or index > len(_model_menu):
-        await update.message.reply_text(f"Invalid number. Use /model to see the list (1-{len(_model_menu)}).")
+        await update.message.reply_text(f"Invalid number. Use /model <n> with 1-{len(_model_menu)}.")
         return
     entry = _model_menu[index - 1]
     MCP_SERVERS[entry["server"]]["model"] = entry["model"]
@@ -1084,31 +1077,38 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text("🔎 Phase 1/3: scanning news for affected tickers…")
+    await update.message.reply_text("🔎 Phase 1/3: analyzing news for affected tickers…")
     try:
         # 1) Refresh Kraken universe
         await asyncio.to_thread(universe.refresh)
+        logger.info(
+            "scan universe: spot_markets=%d futures_markets=%d main_symbols=%d",
+            len(universe.spot_markets), len(universe.futures_markets), len(universe.all_symbols),
+        )
         await update.message.reply_text(
             f"📦 Universo Kraken cargado: {len(universe.all_symbols)} símbolos (spot + futuros)."
         )
 
-        # Phase 1: MCP filters tickers affected by recent news (no price data).
-        prompt = universe.build_prompt()
-        await update.message.reply_text(
-            "📤 Preguntando al MCP qué tickers están afectados por noticias recientes "
-            "(solo lista de tickers, sin precios)…"
+        # Phase 1: local news pipeline filters tickers affected by recent news.
+        await update.message.reply_text("📰 Analizando noticias recientes y buscando tickers afectados…")
+        news_days = max(1, int(os.getenv("NEWS_DAYS", "30")))
+        rows = await asyncio.to_thread(
+            news_pipeline.build_macro_rows, universe, days=news_days, max_rows=10
         )
-        raw = await mcp_client.run_macro_prompt(prompt)
-        rows = parse_macro_table(raw)
+        logger.info("scan news payload: days=%d max_rows=10 rows=%d", news_days, len(rows))
+        logger.info(
+            "scan news rows: %s",
+            ", ".join(f"{r['ticker']} {r['direction']} {r['intensity']}" for r in rows) or "none",
+        )
 
         if not rows:
             LAST_SCAN.clear()
-            await update.message.reply_text("⚠️ El MCP no devolvió ningún ticker afectado por noticias.")
+            await update.message.reply_text("⚠️ No se encontraron noticias con señal clara.")
             return
 
         # Keep only candidates that resolve on Kraken (existence + venue).
-        news: Dict[str, Dict[str, str]] = {r["ticker"]: r for r in rows}
-        mcp_tickers = ", ".join(sorted(news.keys()))
+        news: Dict[str, Dict[str, Any]] = {r["ticker"]: r for r in rows}
+        news_tickers = ", ".join(sorted(news.keys()))
         candidates: List[str] = []
         resolved: Dict[str, Tuple[str, str]] = {}
         for ticker, r in news.items():
@@ -1120,13 +1120,15 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not candidates:
             LAST_SCAN.clear()
             await update.message.reply_text(
-                f"⚠️ El MCP sugirió {len(news)} ticker(es) ({mcp_tickers}) pero ninguno se resolvió en Kraken."
+                f"⚠️ Las noticias mencionaron {len(news)} ticker(s) ({news_tickers}) "
+                "pero ninguno se resolvió en Kraken."
             )
             return
         await update.message.reply_text(
-            f"✅ MCP devolvió {len(news)} ticker(es) afectados por noticias; "
+            f"✅ Noticias devolvieron {len(news)} ticker(s) afectados; "
             f"{len(candidates)} se resolvieron en Kraken."
         )
+        logger.info("scan candidates=%d: %s", len(candidates), ", ".join(candidates))
 
         # Phase 2: download OHLCV for macro + timing timeframes only, score, rank, top-N.
         await update.message.reply_text(f"📊 Phase 2/3: scoring {len(candidates)} candidate(s)…")
@@ -1144,6 +1146,7 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             scored.append({
                 "ticker": sym, "venue": venue, "symbol": symbol,
                 "direction": r["direction"], "score": score,
+                "intensity": r["intensity"], "hold": r["hold"],
                 "last": daily["last"], "exit": r["exit"],
             })
 
@@ -1165,36 +1168,24 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             )
             return
         passed_summary = ", ".join(f"{s['ticker']}({s['score']})" for s in passed)
+        logger.info("scan passed=%d: %s", len(passed), passed_summary)
         await update.message.reply_text(
             f"📈 {len(passed)} de {len(top)} pasaron el umbral (score ≥ {SCORE_THRESHOLD:.0f}): {passed_summary}"
         )
 
-        # MCP once on the passed candidates, with base indicators as optional diagnosis only (not decision input).
-        diag_lines = [data.summary_for(s["ticker"], TIMING_TF) for s in passed]
-        prompt = universe.build_prompt()
-        prompt += "\n\n## Diagnosis (reference only — not a decision input)\n" + "\n".join(diag_lines)
-        logger.info("Macro prompt built (%d chars)", len(prompt))
+        # The news pipeline already provided direction/intensity/hold/exit.
         await update.message.reply_text(
-            f"🔍 Validando con MCP (diagnóstico solo, no decisión) sobre {len(passed)} ticker(es)…"
-        )
-        raw = await mcp_client.run_macro_prompt(prompt)
-        mcp_rows = parse_macro_table(raw)
-        mcp_dir = {r["ticker"]: r for r in mcp_rows}
-        mcp_tickers_validated = ", ".join(sorted(mcp_dir.keys())) if mcp_dir else "ninguno"
-        await update.message.reply_text(
-            f"🧠 MCP respondió para: {mcp_tickers_validated}"
+            f"🧠 Noticias validadas para {len(passed)} ticker(s)…"
         )
 
-        # Valid rows: direction/intensity/hold/exit from MCP if available, else from news.
         valid_rows: List[Dict[str, str]] = []
         for s in passed:
-            mcp = mcp_dir.get(s["ticker"])
             valid_rows.append({
                 "ticker": s["ticker"],
-                "direction": mcp["direction"] if mcp else s["direction"],
-                "intensity": str(mcp["intensity"]) if mcp else "3",
-                "hold": mcp["hold"] if mcp else "",
-                "exit": mcp["exit"] if mcp else s["exit"],
+                "direction": s["direction"],
+                "intensity": str(s["intensity"]),
+                "hold": s["hold"],
+                "exit": s["exit"],
             })
 
         LAST_SCAN.clear()

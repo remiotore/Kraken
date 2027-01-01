@@ -6,3 +6,7 @@ werkzeug>=3.0.0
 httpx
 numpy
 ta-lib
+feedparser
+trafilatura
+vaderSentiment
+chromadb

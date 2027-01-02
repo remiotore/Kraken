@@ -1529,8 +1529,9 @@ INDEX_HTML = r"""
     .info-card .kv b { color:#8b949e; }
     .dashboard-grid { display:grid; grid-template-columns: 2fr 1fr; gap:20px; margin-bottom:30px; align-items: start; }
     @media (max-width: 900px) { .dashboard-grid { grid-template-columns: 1fr; } }
-    .chart-col { display:flex; flex-direction:column; gap:12px; min-height: 520px; }
-    .stats-col { display:flex; flex-direction:column; gap:12px; }
+    .chart-col { display:flex; flex-direction:column; gap:12px; min-height: 600px; }
+    .right-col { display:flex; flex-direction:column; gap:12px; }
+    .controls-row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin:8px 0 16px 0; }
     .btn { background:#238636; color:#fff; border:0; padding:8px 14px; border-radius:6px; cursor:pointer; }
     .btn:hover { background:#2ea043; }
     .pill { display:inline-block; padding:2px 8px; border-radius:12px; background:#21262d; font-size:12px; }
@@ -1541,33 +1542,31 @@ INDEX_HTML = r"""
   <button class="btn" onclick="loadAll()">Refresh</button>
   <span id="last-update" style="color:#8b949e;font-size:12px;margin-left:10px;"></span>
 
+  <div class="controls-row">
+    <label style="color:#8b949e;font-size:12px;">Ticker <select id="ticker-select"></select></label>
+    <label style="color:#8b949e;font-size:12px;">Timeframe <select id="tf-select"><option value="1h">1h</option><option value="4h">4h</option><option value="1d">1d</option></select></label>
+    <label style="color:#8b949e;font-size:12px;">Bars <select id="limit-select"><option value="100">100</option><option value="200" selected>200</option><option value="500">500</option></select></label>
+    <button class="btn" id="load-chart">Load</button>
+    <span id="chart-status" style="color:#8b949e;font-size:12px;margin-left:8px;"></span>
+  </div>
+
   <div class="dashboard-grid">
     <div class="chart-col">
-      <h2 style="margin-top:0;color:#8b949e;">Chart</h2>
-      <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:8px 0 12px 0;">
-        <label style="color:#8b949e;font-size:12px;">Ticker <select id="ticker-select"></select></label>
-        <label style="color:#8b949e;font-size:12px;">Timeframe <select id="tf-select"><option value="1h">1h</option><option value="4h">4h</option><option value="1d">1d</option></select></label>
-        <label style="color:#8b949e;font-size:12px;">Bars <select id="limit-select"><option value="100">100</option><option value="200" selected>200</option><option value="500">500</option></select></label>
-        <button class="btn" id="load-chart">Load</button>
-        <span id="chart-status" style="color:#8b949e;font-size:12px;margin-left:8px;"></span>
-      </div>
       <div class="chart-card">
         <canvas id="main-chart"></canvas>
       </div>
-      <div class="chart-card">
-        <h3 style="margin:0 0 8px;color:#8b949e;font-size:15px;">PnL / ROI</h3>
-        <div style="font-size:11px;color:#8b949e;margin-bottom:6px;">Cumulative PnL (closed) + unrealized (open), by close/exit time</div>
-        <canvas id="pnl-chart"></canvas>
-      </div>
     </div>
-
-    <div class="stats-col">
+    <div class="right-col">
       <div class="info-card">
-        <h3>Stats del ticker</h3>
+        <h3>PNL Total</h3>
+        <div id="pnl-total" class="kv">—</div>
+      </div>
+      <div class="info-card">
+        <h3>Stats</h3>
         <div id="ticker-stats" class="kv">Select a ticker</div>
       </div>
       <div class="info-card">
-        <h3>Indicators calculados</h3>
+        <h3>Indicators</h3>
         <div id="ticker-indicators" class="kv">—</div>
       </div>
     </div>
@@ -1593,7 +1592,6 @@ INDEX_HTML = r"""
     const tickerStats = document.getElementById('ticker-stats');
     const tickerIndicators = document.getElementById('ticker-indicators');
     let mainChart = null;
-    let pnlChart = null;
 
     function fmt(x) { return x == null ? '—' : Number(x).toFixed(4); }
 
@@ -1751,76 +1749,26 @@ INDEX_HTML = r"""
       });
     }
 
-    // PnL / cumulative ROI chart: one point per trade (open or closed),
-    // ordered by entry time. Closed trades use realized ROI; open trades use
-    // current unrealized ROI. Line connects cumulative sum; bars show per-trade ROI.
-    function drawPnlChart(trades) {
-      const ctx = document.getElementById('pnl-chart');
-      if (pnlChart) { pnlChart.destroy(); pnlChart = null; }
-      if (!trades || !trades.length) {
-        ctx.getContext('2d').clearRect(0, 0, ctx.width, ctx.height);
-        return;
-      }
-      const pts = trades.slice().sort((a, b) => (a.entry_time || '').localeCompare(b.entry_time || ''));
-      const labels = pts.map(t => (t.entry_time || '').slice(0, 16).replace('T', ' '));
-      const rois = pts.map(t => t.roi == null ? 0 : t.roi);
-      let cum = 0;
-      const cumulative = rois.map(r => { cum += r; return cum; });
-      pnlChart = new Chart(ctx, {
-        type: 'bar',
-        data: {
-          labels: labels,
-          datasets: [{
-            label: 'ROI per trade (%)',
-            data: rois,
-            backgroundColor: rois.map(r => (r >= 0 ? '#2ecc71' : '#e74c3c')),
-            borderRadius: 4,
-            barThickness: 18,
-          }, {
-            label: 'Cumulative PnL (%)',
-            data: cumulative,
-            type: 'line',
-            borderColor: '#58a6ff',
-            backgroundColor: 'rgba(88,166,255,0.12)',
-            fill: true,
-            tension: 0.3,
-            pointRadius: 3,
-            borderWidth: 2,
-            yAxisID: 'y1',
-          }]
-        },
-        options: {
-          responsive: true,
-          interaction: { mode: 'nearest', intersect: false },
-          plugins: {
-            legend: { labels: { color: '#e6e6e6' } },
-            title: { display: true, text: 'PnL / ROI per trade', color: '#e6e6e6' },
-          },
-          scales: {
-            x: { ticks: { color: '#8b949e', maxTicksLimit: 10 } },
-            y: {
-              id: 'y',
-              position: 'left',
-              ticks: { color: '#8b949e', callback: v => v + '%' },
-              title: { display: true, text: 'ROI %', color: '#8b949e' }
-            },
-            y1: {
-              id: 'y1',
-              position: 'right',
-              ticks: { color: '#58a6ff', callback: v => v + '%' },
-              title: { display: true, text: 'Cumulative %', color: '#58a6ff' },
-              grid: { drawOnChartArea: false }
-            }
-          }
-        }
-      });
-    }
-
-    async function loadPnlChart() {
+    async function loadPnlTotal() {
       try {
         const trades = await (await fetch('/api/trades')).json();
-        drawPnlChart(trades);
-      } catch (e) { console.error('pnl chart error', e); }
+        let totalRoi = 0;
+        let n = 0;
+        let wins = 0;
+        let losses = 0;
+        for (const t of trades) {
+          if (t.roi != null) {
+            totalRoi += t.roi;
+            n++;
+            if (t.roi >= 0) wins++; else losses++;
+          }
+        }
+        const el = document.getElementById('pnl-total');
+        const cls = totalRoi >= 0 ? 'pos' : 'neg';
+        el.innerHTML =
+          '<b>Total ROI:</b> <span class="' + cls + '">' + totalRoi.toFixed(2) + '%</span><br>' +
+          '<b>Trades:</b> ' + n + '  <b>Wins:</b> ' + wins + '  <b>Losses:</b> ' + losses;
+      } catch (e) { console.error('pnl total error', e); }
     }
 
     loadBtn.addEventListener('click', loadChart);
@@ -1870,17 +1818,17 @@ INDEX_HTML = r"""
 
     loadAll = async function() {
       await loadTradesTable();
-      await loadPnlChart();
+      await loadPnlTotal();
       document.getElementById('last-update').textContent =
         'Updated: ' + new Date().toLocaleTimeString();
     };
 
     fillTickers().then(loadChart);
     loadTradesTable();
-    loadPnlChart();
+    loadPnlTotal();
     setInterval(loadChart, 15000);
     setInterval(loadTradesTable, 15000);
-    setInterval(loadPnlChart, 15000);
+    setInterval(loadPnlTotal, 15000);
   </script>
 </body>
 </html>

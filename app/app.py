@@ -497,6 +497,16 @@ async def _run_scan_cycle(send) -> None:
     send: async callable(text: str). Usado por cmd_scan (Telegram reply) y
     por scheduled_scan (notify al chat fijo TELEGRAM_CHAT_ID).
     """
+    _orig = send
+    _buf: list[str] = []
+
+    async def send(text: str) -> None:
+        if "Phase " in str(text) and _buf:
+            await _orig("\n".join(_buf))
+            _buf.clear()
+        _buf.append(str(text))
+
+    # flush helper al final se invoca manualmente abajo
     await send(phase("🔎", 1, "Kraken universe"))
     try:
         SUGGESTED_LEVERAGE.clear()
@@ -755,7 +765,14 @@ async def _run_scan_cycle(send) -> None:
             await send(task_fail(f"IA close suggestions no disponibles: {e}"))
     except Exception as e:
         logger.exception("scan error: %s", e)
-        await send(f"❌ Error: {str(e) or type(e).__name__}")
+        if _buf:
+            await _orig("\n".join(_buf))
+            _buf.clear()
+        await _orig(f"❌ Error: {str(e) or type(e).__name__}")
+    finally:
+        if _buf:
+            await _orig("\n".join(_buf))
+            _buf.clear()
 
 
 async def scheduled_scan(interval: float) -> None:

@@ -55,7 +55,7 @@ flowchart TD
 
 **Close behavior:** `/close` (no args) only *lists* open trades — it does not close anything. Use `/close <id|ticker>` to close one, or `/close all` to close every open trade at once.
 
-**Autonomous scan:** the bot runs `/scan` on its own every `SCAN_INTERVAL_SECONDS` (default 4 hours) and publishes the result in `TELEGRAM_CHAT_ID` (same chat that receives auto-closes). Includes opportunities, MCP-suggested leverage, and close suggestions for open trades. Activates only if `TELEGRAM_CHAT_ID` is defined. To disable: set `SCAN_INTERVAL_SECONDS=0` or leave `TELEGRAM_CHAT_ID` undefined.
+**Autonomous scan:** the bot runs `/scan` on its own every `AUTO_TRADE_REFRESH_SECONDS` (default 1 hour / 3600 seconds, `0` disables) and publishes the result in `TELEGRAM_CHAT_ID` (same chat that receives auto-closes). Includes opportunities, MCP-suggested leverage, and close suggestions for open trades. Activates only if `TELEGRAM_CHAT_ID` is defined. To disable: set `AUTO_TRADE_REFRESH_SECONDS=0` or leave `TELEGRAM_CHAT_ID` undefined.
 
 ## Services
 
@@ -94,7 +94,7 @@ Both LLM servers connect to the MCP at `$MCP_SERVER_URL` (default `http://host.d
 
 ## Files
 
-- `app/` — bot code (`app.py`, `news_pipeline.py`), Dockerfile, requirements, tests
+- `app/` — bot code (`app.py`, `src/news_pipeline.py`), Dockerfile, requirements, tests
 - `app/tests/test_news.py` — news row/direction boundary tests
 - `servers/opencode/` — OpenCode server Dockerfile + entrypoint
 - `servers/kilo/` — Kilo server Dockerfile + entrypoint
@@ -102,7 +102,7 @@ Both LLM servers connect to the MCP at `$MCP_SERVER_URL` (default `http://host.d
 
 ## Main env vars
 
-`OPENCODE_MODEL`, `KILO_MODEL` (default model per server), `OPENCODE_SERVER_URL`, `KILO_SERVER_URL`, `MCP_SERVER_URL`, `TRADE_SIZE_USD`, `LEVERAGE` (default `1`), `PAPER_MODE`.
+`OPENCODE_MODEL`, `KILO_MODEL` (default model per server), `OPENCODE_SERVER_URL`, `KILO_SERVER_URL`, `MCP_SERVER_URL`, `TRADE_SIZE_USD`, `LEVERAGE` (default `1`), `PAPER_MODE`, `AUTO_TRADE_REFRESH_SECONDS` (default `3600`/1h, `0` disables), `AUTO_TRADE_THRESHOLD_OPEN` (default `5`), `AUTO_TRADE_THRESHOLD_CLOSE` (default `4`).
 
 ## Tests
 

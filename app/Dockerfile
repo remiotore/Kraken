@@ -16,9 +16,11 @@ COPY app/requirements.txt ./
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
-COPY app/app.py app/news_pipeline.py ./
+COPY app/app.py ./app/app.py
+COPY app/__init__.py ./app/__init__.py
+COPY app/src ./app/src
 
 # Puerto del dashboard Flask.
 EXPOSE 5002
 
-CMD ["python", "app.py"]
+CMD ["python", "app/app.py"]

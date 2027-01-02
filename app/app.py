@@ -50,10 +50,12 @@ MCP_DEFAULTS = {name: cfg["model"] for name, cfg in MCP_SERVERS.items()}
 MCP_ACTIVE = "kilo"
 _model_menu: List[Dict[str, str]] = []
 
-TRADES_FILE = Path("trades.json")
-TRADES_TMP = Path("trades.json.tmp")
+TRADES_FILE = Path(os.getenv("TRADES_FILE", "trades.json"))
+TRADES_TMP = Path(str(TRADES_FILE) + ".tmp")
 MONITOR_INTERVAL_SECONDS = 10
 TRADE_SIZE_USD = float(os.getenv("TRADE_SIZE_USD", "100"))
+LEVERAGE = float(os.getenv("LEVERAGE", "1"))
+SCAN_INTERVAL_SECONDS = float(os.getenv("SCAN_INTERVAL_SECONDS", str(4 * 3600)))
 
 # Market data + indicators (only the two timeframes the pipeline uses)
 DATA_DIR = Path("market_data")
@@ -421,7 +423,7 @@ class KrakenRouter:
             logger.warning("get_history(%s): %s", ticker, e)
             return []
 
-    def open_position(self, ticker: str, direction: str, size_usd: float) -> Optional[Dict[str, Any]]:
+    def open_position(self, ticker: str, direction: str, size_usd: float, leverage: float = LEVERAGE) -> Optional[Dict[str, Any]]:
         resolved = universe.resolve(ticker)
         if resolved is None:
             logger.warning("Ticker %s does not resolve on Kraken", ticker)
@@ -430,17 +432,17 @@ class KrakenRouter:
         price = self.get_price(ticker)
         if price is None:
             return None
-        size = size_usd / price
+        size = (size_usd * leverage) / price
 
         if PAPER_MODE:
-            return {"venue": venue, "symbol": symbol, "paper": True, "price": price, "size": size}
+            return {"venue": venue, "symbol": symbol, "paper": True, "price": price, "size": size, "leverage": leverage}
 
         try:
             ex = self.get_exchange(venue)
             side = "buy" if direction == "LONG" else "sell"
             order = ex.create_market_order(symbol, side, size)
             return {"venue": venue, "symbol": symbol, "paper": False,
-                    "price": price, "size": size, "order_id": order.get("id")}
+                    "price": price, "size": size, "order_id": order.get("id"), "leverage": leverage}
         except Exception as e:
             logger.exception("Kraken order failed %s %s: %s", venue, symbol, e)
             return None
@@ -495,7 +497,7 @@ def _indicators(closes: List[float], highs: Optional[List[float]] = None, lows: 
 
 
 def _ticker_stats(ohlcv: List[List[float]]) -> Dict[str, Optional[float]]:
-    """Calcula stats de precio a partir de OHLCV: cambio 24h, 7d, volatilidad, liquidez."""
+    """Calculates price stats from OHLCV: 24h change, 7d change, volatility, liquidity."""
     if not ohlcv or len(ohlcv) < 2:
         return {"change_24h": None, "change_7d": None, "volatility": None, "avg_volume": None}
     closes = [float(c[4]) for c in ohlcv]
@@ -773,8 +775,8 @@ def _na(value: Any, decimals: Optional[int] = None) -> str:
 # =========================
 # OPEN / CLOSE
 # =========================
-async def open_trade_from_row(row: Dict[str, str]) -> Optional[Dict[str, Any]]:
-    result = await asyncio.to_thread(router.open_position, row["ticker"], row["direction"], TRADE_SIZE_USD)
+async def open_trade_from_row(row: Dict[str, str], leverage: float = LEVERAGE) -> Optional[Dict[str, Any]]:
+    result = await asyncio.to_thread(router.open_position, row["ticker"], row["direction"], TRADE_SIZE_USD, leverage)
     if result is None:
         return None
     resolved = universe.resolve(row["ticker"])
@@ -805,6 +807,8 @@ async def open_trade_from_row(row: Dict[str, str]) -> Optional[Dict[str, Any]]:
             "status": "open",
             "intensity": row["intensity"],
             "hold": row["hold"],
+            "leverage": result.get("leverage", leverage),
+            "trail_best": result["price"],
         }
         trades.append(trade)
         _write_trades_file(trades)
@@ -858,6 +862,20 @@ def is_price_based_exit(condition: str) -> Optional[float]:
     return None
 
 
+def is_trailing_exit(condition: str) -> Optional[float]:
+    # "trailing stop 5%", "trail 2.5%", "trailing loss 3 %"
+    m = re.search(
+        r"trail(?:ing)?(?:\s*stop)?(?:\s*loss)?\s*([0-9.,]+)\s*%?",
+        condition, re.I,
+    )
+    if m:
+        try:
+            return float(m.group(1).replace(",", "")) / 100.0
+        except ValueError:
+            return None
+    return None
+
+
 def is_time_based_exit(condition: str) -> Optional[timedelta]:
     m = re.search(r"after\s*(\d+)\s*(day|days|hour|hours)", condition, re.I)
     if m:
@@ -882,6 +900,43 @@ async def check_exit_conditions() -> None:
                             close, reason = True, f"Stop loss {price_level}"
                         elif trade["direction"] == "SHORT" and current >= price_level:
                             close, reason = True, f"Stop loss {price_level}"
+
+                # Trailing stop: tracks the best price reached and exits when price
+                # retraces by trail_pct from that best. Watermark is persisted so it
+                # survives across check cycles.
+                trail_pct = is_trailing_exit(cond)
+                if trail_pct is not None and not close:
+                    current = await asyncio.to_thread(router.get_price, trade["ticker"])
+                    if current is not None:
+                        best = trade.get("trail_best")
+                        if best is None:
+                            best = trade["entry_price"]
+                            trade["trail_best"] = best
+                        improved = False
+                        if trade["direction"] == "LONG" and current > best:
+                            trade["trail_best"] = current
+                            best = current
+                            improved = True
+                        elif trade["direction"] == "SHORT" and current < best:
+                            trade["trail_best"] = current
+                            best = current
+                            improved = True
+                        if improved:
+                            with _trades_lock:
+                                all_trades = _read_trades_file()
+                                for tt in all_trades:
+                                    if tt["id"] == trade["id"]:
+                                        tt["trail_best"] = trade["trail_best"]
+                                        break
+                                _write_trades_file(all_trades)
+                        if trade["direction"] == "LONG":
+                            trail_level = best * (1 - trail_pct)
+                            if current <= trail_level:
+                                close, reason = True, f"Trailing stop {trail_level:.4f}"
+                        else:
+                            trail_level = best * (1 + trail_pct)
+                            if current >= trail_level:
+                                close, reason = True, f"Trailing stop {trail_level:.4f}"
 
                 if not close:
                     delta = is_time_based_exit(cond)
@@ -928,6 +983,7 @@ async def notify(text: str) -> None:
 # OPPORTUNITIES
 # =========================
 LAST_SCAN: List[Dict[str, str]] = []
+SUGGESTED_LEVERAGE: Dict[str, float] = {}
 
 INTENSITY_ICONS = {0: "0", 1: "●", 2: "●●", 3: "●●●", 4: "●●●●", 5: "●●●●●"}
 
@@ -937,8 +993,8 @@ WELCOME = (
     "/model <n> — select model n\n"
     "/mcp [opencode|kilo] — switch server\n"
     "/scan — refresh Kraken tickers, compute indicators, and run macro scan\n"
-    "/open <n|ticker> — open a scan result immediately\n"
-    "/close <id|ticker> — close a trade\n"
+    "/open <n|ticker> [leverage] — open a scan result immediately\n"
+    "/close <id|ticker>|all — close a trade or all open trades\n"
     "/roi [id|ticker] — ROI for a trade or all open trades\n"
     "/status — open trades and ROI\n"
     "/list — main Kraken tickers\n"
@@ -952,6 +1008,7 @@ def trade_message(trade: Dict[str, Any]) -> str:
         f"{icon} Trade #{trade['id']} opened\n"
         f"{trade['ticker']} {trade['direction']} @ {trade['entry_price']:.4f}\n"
         f"Venue: {trade['venue']} | {'paper' if trade['paper'] else 'real'}\n"
+        f"Leverage: {trade.get('leverage', 1)}x\n"
         f"Exit: {trade['exit_condition']}"
     )
 
@@ -1076,21 +1133,27 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
-async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text("🔎 Phase 1/3: analyzing news for affected tickers…")
+async def _run_scan_cycle(send) -> None:
+    """Ejecuta un ciclo completo de /scan enviando cada mensaje vía send(text).
+
+    send: async callable(text: str). Usado por cmd_scan (Telegram reply) y
+    por scheduled_scan (notify al chat fijo TELEGRAM_CHAT_ID).
+    """
+    await send("🔎 Phase 1/3: analyzing news for affected tickers…")
     try:
+        SUGGESTED_LEVERAGE.clear()
         # 1) Refresh Kraken universe
         await asyncio.to_thread(universe.refresh)
         logger.info(
             "scan universe: spot_markets=%d futures_markets=%d main_symbols=%d",
             len(universe.spot_markets), len(universe.futures_markets), len(universe.all_symbols),
         )
-        await update.message.reply_text(
-            f"📦 Universo Kraken cargado: {len(universe.all_symbols)} símbolos (spot + futuros)."
+        await send(
+            f"📦 Kraken universe loaded: {len(universe.all_symbols)} symbols (spot/futures)."
         )
 
         # Phase 1: local news pipeline filters tickers affected by recent news.
-        await update.message.reply_text("📰 Analizando noticias recientes y buscando tickers afectados…")
+        await send("📰 Analizando noticias recientes y buscando tickers afectados…")
         news_days = max(1, int(os.getenv("NEWS_DAYS", "30")))
         rows = await asyncio.to_thread(
             news_pipeline.build_macro_rows, universe, days=news_days, max_rows=10
@@ -1103,7 +1166,7 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
         if not rows:
             LAST_SCAN.clear()
-            await update.message.reply_text("⚠️ No se encontraron noticias con señal clara.")
+            await send("⚠️ No news with clear signal found.")
             return
 
         # Keep only candidates that resolve on Kraken (existence + venue).
@@ -1119,19 +1182,19 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             candidates.append(ticker)
         if not candidates:
             LAST_SCAN.clear()
-            await update.message.reply_text(
+            await send(
                 f"⚠️ Las noticias mencionaron {len(news)} ticker(s) ({news_tickers}) "
                 "pero ninguno se resolvió en Kraken."
             )
             return
-        await update.message.reply_text(
-            f"✅ Noticias devolvieron {len(news)} ticker(s) afectados; "
-            f"{len(candidates)} se resolvieron en Kraken."
+        await send(
+            f"✅ News returned {len(news)} affected ticker(s); "
+            f"{len(candidates)} resolved on Kraken."
         )
         logger.info("scan candidates=%d: %s", len(candidates), ", ".join(candidates))
 
         # Phase 2: download OHLCV for macro + timing timeframes only, score, rank, top-N.
-        await update.message.reply_text(f"📊 Phase 2/3: scoring {len(candidates)} candidate(s)…")
+        await send(f"📊 Phase 2/3: scoring {len(candidates)} candidate(s)…")
         await asyncio.to_thread(data.download_for, candidates, timeframes=[MACRO_TF, TIMING_TF])
 
         scored = []
@@ -1154,7 +1217,7 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         top = scored[:TOP_N]
         if not top:
             LAST_SCAN.clear()
-            await update.message.reply_text("⚠️ No candidates with usable market data.")
+            await send("⚠️ No candidates with usable market data.")
             return
 
         # Deterministic filter: score >= threshold.
@@ -1162,20 +1225,20 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not passed:
             top_summary = ", ".join(f"{s['ticker']}({s['score']})" for s in top)
             LAST_SCAN.clear()
-            await update.message.reply_text(
+            await send(
                 f"⚠️ Ninguno superó el umbral (score ≥ {SCORE_THRESHOLD:.0f}). "
-                f"Top calculado: {top_summary}"
+                f"Top calculated: {top_summary}"
             )
             return
         passed_summary = ", ".join(f"{s['ticker']}({s['score']})" for s in passed)
         logger.info("scan passed=%d: %s", len(passed), passed_summary)
-        await update.message.reply_text(
+        await send(
             f"📈 {len(passed)} de {len(top)} pasaron el umbral (score ≥ {SCORE_THRESHOLD:.0f}): {passed_summary}"
         )
 
         # The news pipeline already provided direction/intensity/hold/exit.
-        await update.message.reply_text(
-            f"🧠 Noticias validadas para {len(passed)} ticker(s)…"
+        await send(
+            f"🧠 News validated for {len(passed)} ticker(s)…"
         )
 
         valid_rows: List[Dict[str, str]] = []
@@ -1189,22 +1252,99 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             })
 
         LAST_SCAN.clear()
+        SUGGESTED_LEVERAGE.clear()
         LAST_SCAN.extend(valid_rows)
-        lines = [f"*Opportunities* (score ≥ {SCORE_THRESHOLD:.0f} — reply /open <n> or /open <ticker>):"]
+
+        # Leverage suggested by MCP for each opportunity in this scan.
+        try:
+            leverage_prompt = (
+                "Para cada ticker de esta lista, sugiere un apalancamiento (1-10) "
+                "para abrir la dirección indicada. Responde SOLO con líneas "
+                "TICKER: número, una por ticker.\n\n"
+                + "\n".join(f"{r['ticker']} {r['direction']}" for r in valid_rows)
+            )
+            leverage_ans = await mcp_client.run_macro_prompt(leverage_prompt)
+            for line in leverage_ans.splitlines():
+                if ":" in line:
+                    tk, _, lv = line.partition(":")
+                    try:
+                        lv_f = float(lv.strip())
+                        if lv_f > 0:
+                            SUGGESTED_LEVERAGE[tk.strip()] = lv_f
+                    except ValueError:
+                        pass
+            lv_summary = ", ".join(
+                f"{t}={SUGGESTED_LEVERAGE.get(t, LEVERAGE):.0f}x" for t in [r["ticker"] for r in valid_rows]
+            )
+            await send(
+                f"💳 Leverage suggested — {lv_summary}"
+            )
+        except Exception as e:
+            logger.exception("leverage suggestions failed: %s", e)
+            await send(f"⚠️ Leverage suggested not available: {e}")
+
+        lines = [f"*Opportunities* (score ≥ {SCORE_THRESHOLD:.0f} — reply /open <n|ticker> [leverage]):"]
         for i, r in enumerate(valid_rows, 1):
             icons = INTENSITY_ICONS.get(int(r.get('intensity', 0)), '0')
             lines.append(f"{i}. ||{icons}|| - ||{r['ticker']}|| - {r['direction']} — {r['exit']}")
-        await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+        await send("\n".join(lines))
+
+        # AI close suggestions for currently open trades.
+        await send("🤖 Phase 3/3: asking AI which trades to open/close…")
+        try:
+            trades = load_trades()
+            open_trades = [t for t in trades if t["status"] == "open"]
+            if not open_trades:
+                await send("No open trades to evaluate.")
+            else:
+                trade_lines = []
+                for t in open_trades:
+                    cur = await asyncio.to_thread(router.get_price, t["ticker"])
+                    roi = _calc_roi(t["entry_price"], cur, t["direction"]) if cur else None
+                    roi_s = f"{roi:.2f}%" if roi is not None else "n/a"
+                    cur_s = f"{cur:.4f}" if cur else "n/a"
+                    trade_lines.append(
+                        f"#{t['id']} {t['ticker']} {t['direction']} entry {t['entry_price']:.4f} "
+                        f"cur {cur_s} ROI {roi_s} exit {t.get('exit_condition','—')}"
+                    )
+                prompt = (
+                    "You are a trading assistant. Below are open trades and recent macro news context. "
+                    "For each trade, say CLOSE or KEEP with a one-line reason. Reply as a numbered list matching trade ids.\n\n"
+                    + "\n".join(trade_lines)
+                    + "\n\nBe conservative: only suggest CLOSE if the news/thesis clearly invalidated the trade."
+                )
+                ans = await mcp_client.run_macro_prompt(prompt)
+                await send("*AI close suggestions*\n" + ans)
+        except Exception as e:
+            logger.exception("scan close suggestions failed: %s", e)
+            await send(f"⚠️ AI close suggestions not available: {e}")
     except Exception as e:
         logger.exception("scan error: %s", e)
-        await update.message.reply_text(f"❌ Error: {str(e) or type(e).__name__}")
+        await send(f"❌ Error: {str(e) or type(e).__name__}")
+
+
+async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _run_scan_cycle(update.message.reply_text)
+
+
+async def scheduled_scan() -> None:
+    """Ejecuta /scan de forma autónoma cada SCAN_INTERVAL_SECONDS y lo envía a TELEGRAM_CHAT_ID."""
+    while True:
+        try:
+            await asyncio.sleep(SCAN_INTERVAL_SECONDS)
+            await _run_scan_cycle(notify)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.exception("scheduled scan loop failed: %s", e)
 
 
 async def cmd_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not context.args:
-        await update.message.reply_text("Usage: /open <n|ticker>")
+        await update.message.reply_text("Usage: /open <n|ticker> [leverage]")
         return
     query = context.args[0].strip()
+
     row: Optional[Dict[str, str]] = None
     if query.isdigit():
         idx = int(query) - 1
@@ -1225,19 +1365,55 @@ async def cmd_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if row is None:
         await update.message.reply_text(f"No scan result for {query}. Run /scan first.")
         return
-    trade = await open_trade_from_row(row)
+
+    # Leverage: explícito > sugerido por el MCP en este scan > defecto LEVERAGE.
+    leverage = SUGGESTED_LEVERAGE.get(row["ticker"], LEVERAGE)
+    if len(context.args) > 1:
+        try:
+            leverage = float(context.args[1])
+            if leverage <= 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("❌ Leverage must be a positive number.")
+            return
+    trade = await open_trade_from_row(row, leverage)
     if trade is None:
         await update.message.reply_text(f"Could not open {row['ticker']} {row['direction']}.")
         return
     await update.message.reply_text(trade_message(trade))
-    await notify(trade_message(trade))
 
 
 async def cmd_close(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not context.args:
-        await update.message.reply_text("Usage: /close <id|ticker>")
+        trades = load_trades()
+        open_trades = [t for t in trades if t["status"] == "open"]
+        if not open_trades:
+            await update.message.reply_text("No open trades.")
+            return
+        lines = ["📊 *Open trades*"]
+        for t in open_trades:
+            lines.append(
+                f"#{t['id']} {t['ticker']} {t['direction']} @ {t['entry_price']:.4f}"
+            )
+        lines.append("\nUse /close <id|ticker> to close one, or /close all to close all open trades.")
+        await update.message.reply_text("\n".join(lines))
         return
     query = context.args[0].strip()
+    if query.lower() == "all":
+        trades = load_trades()
+        open_trades = [t for t in trades if t["status"] == "open"]
+        if not open_trades:
+            await update.message.reply_text("No open trades to close.")
+            return
+        closed = []
+        for t in open_trades:
+            result = await close_trade(t["id"], reason="manual")
+            if result:
+                closed.append(result["id"])
+        await update.message.reply_text(
+            f"✅ Closed {len(closed)} trade(s): " + ", ".join(f"#{i}" for i in closed)
+        )
+        return
     trades = load_trades()
     if query.isdigit():
         t = await close_trade(int(query), reason="manual")
@@ -1289,12 +1465,11 @@ async def _trade_roi_line(trade: Dict[str, Any]) -> str:
 async def cmd_roi(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     trades = load_trades()
     if not context.args:
-        open_trades = [t for t in trades if t["status"] == "open"]
-        if not open_trades:
-            await update.message.reply_text("No open trades.")
+        if not trades:
+            await update.message.reply_text("No trades.")
             return
-        lines = ["📊 *Open trade ROI*"]
-        for t in open_trades:
+        lines = ["📊 *Trade ROI*"]
+        for t in trades:
             lines.append(await _trade_roi_line(t))
         await update.message.reply_text("\n".join(lines))
         return
@@ -1372,19 +1547,24 @@ INDEX_HTML = r"""
       <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:8px 0 12px 0;">
         <label style="color:#8b949e;font-size:12px;">Ticker <select id="ticker-select"></select></label>
         <label style="color:#8b949e;font-size:12px;">Timeframe <select id="tf-select"><option value="1h">1h</option><option value="4h">4h</option><option value="1d">1d</option></select></label>
-        <label style="color:#8b949e;font-size:12px;">Barras <select id="limit-select"><option value="100">100</option><option value="200" selected>200</option><option value="500">500</option></select></label>
-        <button class="btn" id="load-chart">Cargar</button>
+        <label style="color:#8b949e;font-size:12px;">Bars <select id="limit-select"><option value="100">100</option><option value="200" selected>200</option><option value="500">500</option></select></label>
+        <button class="btn" id="load-chart">Load</button>
         <span id="chart-status" style="color:#8b949e;font-size:12px;margin-left:8px;"></span>
       </div>
       <div class="chart-card">
         <canvas id="main-chart"></canvas>
+      </div>
+      <div class="chart-card">
+        <h3 style="margin:0 0 8px;color:#8b949e;font-size:15px;">PnL / ROI</h3>
+        <div style="font-size:11px;color:#8b949e;margin-bottom:6px;">Cumulative PnL (closed) + unrealized (open), by close/exit time</div>
+        <canvas id="pnl-chart"></canvas>
       </div>
     </div>
 
     <div class="stats-col">
       <div class="info-card">
         <h3>Stats del ticker</h3>
-        <div id="ticker-stats" class="kv">Selecciona un ticker</div>
+        <div id="ticker-stats" class="kv">Select a ticker</div>
       </div>
       <div class="info-card">
         <h3>Indicators calculados</h3>
@@ -1413,6 +1593,7 @@ INDEX_HTML = r"""
     const tickerStats = document.getElementById('ticker-stats');
     const tickerIndicators = document.getElementById('ticker-indicators');
     let mainChart = null;
+    let pnlChart = null;
 
     function fmt(x) { return x == null ? '—' : Number(x).toFixed(4); }
 
@@ -1422,20 +1603,30 @@ INDEX_HTML = r"""
 
     async function fillTickers() {
       try {
-        const trades = await (await fetch('/api/trades')).json();
-        const seen = [];
-        for (const t of trades) { if (!seen.includes(t.ticker)) seen.push(t.ticker); }
-        if (!seen.length) seen.push('BTC/USD'); // valor por defecto si no hay trades
+        // Todos los símbolos disponibles del universo Kraken, no solo los que ya tienen trades.
+        let seen = [];
+        try {
+          const all = await (await fetch('/api/tickers')).json();
+          seen = Array.isArray(all) ? all : [];
+        } catch (e) { /* universo no cargado aún */ }
+        // Asegura que aparezcan también tickers con trades aunque no estén en el universo.
+        try {
+          const trades = await (await fetch('/api/trades')).json();
+          for (const t of trades) {
+            if (!seen.includes(t.ticker)) seen.push(t.ticker);
+          }
+        } catch (e) {}
+        if (!seen.length) seen.push('BTC/USD'); // default if no trades
         tickerSelect.innerHTML = seen.map(s => '<option>' + escapeHtml(s) + '</option>').join('');
         if (seen.length) tickerSelect.value = seen[0];
         loadTickerInfo(seen[0]);
       } catch (e) {
-        status.textContent = 'No se pudieron cargar tickers';
+        status.textContent = 'Could not load tickers';
       }
     }
 
     async function loadTickerInfo(ticker) {
-      // Indicadores + stats calculados SOLO para este ticker (ta-lib), no los 1600 de Kraken.
+      // Indicators + stats calculated ONLY for this ticker (ta-lib), not the 1600 from Kraken.
       try {
         const tf = tfSelect.value;
         const limit = limitSelect.value;
@@ -1457,9 +1648,9 @@ INDEX_HTML = r"""
             '<b>Volumen:</b> ' + (ind.volume != null ? ind.volume.toFixed(0) : '—');
         }
       } catch (e) {
-        tickerIndicators.textContent = 'Error cargando indicators';
+        tickerIndicators.textContent = 'Error loading indicators';
       }
-      // Stats: cambio 24h, 7d, volatilidad, liquidez
+      // Stats: 24h change, 7d change, volatility, liquidity
       try {
         const tf = tfSelect.value;
         const limit = limitSelect.value;
@@ -1471,7 +1662,7 @@ INDEX_HTML = r"""
         const ch7d = st.change_7d != null ? st.change_7d.toFixed(2) + '%' : '—';
         const vol = st.volatility != null ? st.volatility.toFixed(2) + '%' : '—';
         const liq = st.avg_volume != null ? st.avg_volume.toFixed(0) : '—';
-        // Precio actual desde /api/trades (busca trades abiertos de este ticker)
+        // Current price from /api/trades (looks for open trades of this ticker)
         const trades = await (await fetch('/api/trades')).json();
         const open = trades.find(t => t.ticker === ticker && t.status === 'open');
         if (open) {
@@ -1483,38 +1674,38 @@ INDEX_HTML = r"""
             '<b>Entry:</b> ' + fmt(open.entry_price) + '<br>' +
             '<b>Current:</b> ' + fmt(cur) + '<br>' +
             '<b>ROI:</b> <span class="' + (open.roi != null && open.roi >= 0 ? 'pos' : 'neg') + '">' + roi + '</span>' +
-            '<br><b>Cambio 24h:</b> ' + ch24 +
-            '<br><b>Cambio 7d:</b> ' + ch7d +
-            '<br><b>Volatilidad:</b> ' + vol +
-            '<br><b>Liquidez (vol prom):</b> ' + liq;
+            '<br><b>24h Change:</b> ' + ch24 +
+            '<br><b>7d Change:</b> ' + ch7d +
+            '<br><b>Volatility:</b> ' + vol +
+            '<br><b>Liquidity (avg vol):</b> ' + liq;
         } else {
           tickerStats.innerHTML =
             '<b>Ticker:</b> ' + escapeHtml(ticker) + '<br>' +
-            '<b>Sin posición abierta</b><br>' +
-            '<b>Cambio 24h:</b> ' + ch24 +
-            '<br><b>Cambio 7d:</b> ' + ch7d +
-            '<br><b>Volatilidad:</b> ' + vol +
-            '<br><b>Liquidez (vol prom):</b> ' + liq;
+            '<b>No open position</b><br>' +
+            '<b>24h Change:</b> ' + ch24 +
+            '<br><b>7d Change:</b> ' + ch7d +
+            '<br><b>Volatility:</b> ' + vol +
+            '<br><b>Liquidity (avg vol):</b> ' + liq;
         }
       } catch (e) {
-        tickerStats.textContent = 'Error cargando stats';
+        tickerStats.textContent = 'Error loading stats';
       }
     }
 
     async function loadChart() {
       const ticker = tickerSelect.value;
-      if (!ticker) { status.textContent = 'Selecciona un ticker'; return; }
+      if (!ticker) { status.textContent = 'Select a ticker'; return; }
       const tf = tfSelect.value;
       const limit = limitSelect.value;
-      status.textContent = 'Cargando…';
+      status.textContent = 'Loading…';
       try {
         const resp = await fetch('/api/history/' + encodeURIComponent(ticker) +
           '?timeframe=' + encodeURIComponent(tf) + '&limit=' + encodeURIComponent(limit));
         const hist = await resp.json();
         drawMainChart(ticker, hist, tf);
-        status.textContent = hist.length + ' barras · ' + tf + ' · ' + new Date().toLocaleTimeString();
+        status.textContent = hist.length + ' bars · ' + tf + ' · ' + new Date().toLocaleTimeString();
       } catch (e) {
-        status.textContent = 'Error cargando historial';
+        status.textContent = 'Error loading history';
         console.error(e);
       }
     }
@@ -1560,10 +1751,93 @@ INDEX_HTML = r"""
       });
     }
 
+    // PnL / cumulative ROI chart: one point per trade (open or closed),
+    // ordered by entry time. Closed trades use realized ROI; open trades use
+    // current unrealized ROI. Line connects cumulative sum; bars show per-trade ROI.
+    function drawPnlChart(trades) {
+      const ctx = document.getElementById('pnl-chart');
+      if (pnlChart) { pnlChart.destroy(); pnlChart = null; }
+      if (!trades || !trades.length) {
+        ctx.getContext('2d').clearRect(0, 0, ctx.width, ctx.height);
+        return;
+      }
+      const pts = trades.slice().sort((a, b) => (a.entry_time || '').localeCompare(b.entry_time || ''));
+      const labels = pts.map(t => (t.entry_time || '').slice(0, 16).replace('T', ' '));
+      const rois = pts.map(t => t.roi == null ? 0 : t.roi);
+      let cum = 0;
+      const cumulative = rois.map(r => { cum += r; return cum; });
+      pnlChart = new Chart(ctx, {
+        type: 'bar',
+        data: {
+          labels: labels,
+          datasets: [{
+            label: 'ROI per trade (%)',
+            data: rois,
+            backgroundColor: rois.map(r => (r >= 0 ? '#2ecc71' : '#e74c3c')),
+            borderRadius: 4,
+            barThickness: 18,
+          }, {
+            label: 'Cumulative PnL (%)',
+            data: cumulative,
+            type: 'line',
+            borderColor: '#58a6ff',
+            backgroundColor: 'rgba(88,166,255,0.12)',
+            fill: true,
+            tension: 0.3,
+            pointRadius: 3,
+            borderWidth: 2,
+            yAxisID: 'y1',
+          }]
+        },
+        options: {
+          responsive: true,
+          interaction: { mode: 'nearest', intersect: false },
+          plugins: {
+            legend: { labels: { color: '#e6e6e6' } },
+            title: { display: true, text: 'PnL / ROI per trade', color: '#e6e6e6' },
+          },
+          scales: {
+            x: { ticks: { color: '#8b949e', maxTicksLimit: 10 } },
+            y: {
+              id: 'y',
+              position: 'left',
+              ticks: { color: '#8b949e', callback: v => v + '%' },
+              title: { display: true, text: 'ROI %', color: '#8b949e' }
+            },
+            y1: {
+              id: 'y1',
+              position: 'right',
+              ticks: { color: '#58a6ff', callback: v => v + '%' },
+              title: { display: true, text: 'Cumulative %', color: '#58a6ff' },
+              grid: { drawOnChartArea: false }
+            }
+          }
+        }
+      });
+    }
+
+    async function loadPnlChart() {
+      try {
+        const trades = await (await fetch('/api/trades')).json();
+        drawPnlChart(trades);
+      } catch (e) { console.error('pnl chart error', e); }
+    }
+
     loadBtn.addEventListener('click', loadChart);
     tickerSelect.addEventListener('change', async () => { loadChart(); loadTickerInfo(tickerSelect.value); });
     tfSelect.addEventListener('change', loadChart);
     limitSelect.addEventListener('change', loadChart);
+
+    // Clic en una fila de trades: selecciona ese ticker en el gráfico.
+    const tbody = document.querySelector('#trades-table tbody');
+    tbody.addEventListener('click', (e) => {
+      const tr = e.target.closest('tr');
+      if (tr && tr.dataset.ticker) {
+        tickerSelect.value = tr.dataset.ticker;
+        loadChart();
+        loadTickerInfo(tr.dataset.ticker);
+      }
+    });
 
     // Tabla de trades (actualización ligera, separada del chart)
     async function loadTradesTable() {
@@ -1575,6 +1849,8 @@ INDEX_HTML = r"""
           const roiCls = t.roi == null ? '' : (t.roi >= 0 ? 'pos' : 'neg');
           const price = t.status === 'closed' ? t.exit_price : t.current_price;
           const tr = document.createElement('tr');
+          tr.dataset.ticker = escapeHtml(t.ticker);
+          tr.style.cursor = 'pointer';
           tr.innerHTML = `
             <td>${t.id}</td>
             <td><b>${escapeHtml(t.ticker)}</b></td>
@@ -1594,14 +1870,17 @@ INDEX_HTML = r"""
 
     loadAll = async function() {
       await loadTradesTable();
+      await loadPnlChart();
       document.getElementById('last-update').textContent =
         'Updated: ' + new Date().toLocaleTimeString();
     };
 
     fillTickers().then(loadChart);
     loadTradesTable();
+    loadPnlChart();
     setInterval(loadChart, 15000);
     setInterval(loadTradesTable, 15000);
+    setInterval(loadPnlChart, 15000);
   </script>
 </body>
 </html>
@@ -1685,6 +1964,11 @@ def api_data_all():
     return jsonify([data.summary_for(sym, INDICATOR_TF) for sym in sorted(universe.all_symbols)])
 
 
+@flask_app.route("/api/tickers")
+def api_tickers():
+    return jsonify(sorted(universe.all_symbols))
+
+
 @flask_app.route("/api/data/refresh", methods=["POST"])
 def api_data_refresh():
     try:
@@ -1759,7 +2043,9 @@ async def main_async():
             logger.warning("Could not send startup help message: %s", e)
 
     asyncio.create_task(check_exit_conditions())
-    logger.info("Telegram bot ready. Commands: /help /model /mcp /scan /open <n|ticker> /close <id|ticker> /roi [x] /status /list")
+    if SCAN_INTERVAL_SECONDS > 0:
+        asyncio.create_task(scheduled_scan())
+    logger.info("Telegram bot ready. Commands: /help /model /mcp /scan /open <n|ticker> [leverage] /close <id|ticker>|all /roi [x] /status /list")
 
     # Preload market data after the bot is pollable; otherwise /help is unreachable for minutes.
     asyncio.create_task(_preload_market_data())

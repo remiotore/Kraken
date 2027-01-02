@@ -38,7 +38,10 @@ class KrakenRouter:
         venue, symbol = resolved
         try:
             ohlcv = self.get_exchange(venue).fetch_ohlcv(symbol, timeframe, limit=limit)
-            return [{"t": int(ts), "close": float(c)} for ts, o, h, l, c, v in ohlcv]
+            return [
+                {"t": int(ts), "o": float(o), "h": float(h), "l": float(l), "c": float(c), "v": float(v)}
+                for ts, o, h, l, c, v in ohlcv
+            ]
         except Exception as e:
             logger.warning("get_history(%s): %s", ticker, e)
             return []

@@ -13,6 +13,8 @@ docker compose logs -f app
 
 Dashboard: http://localhost:5002
 
+![Dashboard](docs/dashboard.png)
+
 ## Telegram commands
 
 - `/help` — command list
@@ -22,6 +24,51 @@ Dashboard: http://localhost:5002
 
 Default server is `kilo`. `/model <n>` resolves against the free models from:
 `https://opencode.ai/inference/v1/models` and `https://ai-gateway.kilo.ai/api/v1/models`.
+
+## Telegram
+
+```text
+⚙️ Setup
+  Universe    : 45 active (1441 spot · 208 futures)
+  Threshold   : score ≥ 60.0
+  Feeds       : 1 sources
+  Hold policy : 24h
+  Trade size  : $100
+  Bot leverage: 1x
+  Paper mode  : yes
+  Auto-open   : intensity ≥ 5
+  Auto-close  : intensity ≤ 4
+  Timeframes  : 1h, 1d
+  MCP         : kilo
+  Pairs       :
+    AAPLX/USD:USD, ADA/USD, AMZNX/USD:USD, APT/USD, ARB/USD, ATOM/USD, AVAX/USD
+    BNB/USD, BTC/USD, CHF/USD:USD, COINX/USD:USD, CRCLX/USD:USD, DOGE/USD, DOT/USD
+    ETH/USD, EUR/USD:USD, GBP/USD:USD, GLDX/USD:USD, GOOGLX/USD:USD, HOODX/USD:USD
+    INJ/USD, LINK/USD, LTC/USD, METAX/USD:USD, MSTRX/USD:USD, NEAR/USD
+    NVDAX/USD:USD, OP/USD, PEPE/USD, QQQX/USD:USD, SEI/USD, SHIB/USD, SOL/USD
+    SPX/USD:USD, SPYX/USD:USD, SUI/USD, TIA/USD, TON/USD, TRX/USD, TSLAX/USD:USD
+    US100/USD:USD, WIF/USD, XAG/USD:USD, XAU/USD:USD, XRP/USD
+
+📰 Phase 1 · News
+  Fetched 8 items · Resolved 8/8
+  Matched tickers (8):
+    AAPLX/USD:USD ← 1 news
+    CRCLX/USD:USD ← 1 news
+    GOOGLX/USD:USD ← 1 news
+    METAX/USD:USD ← 1 news
+    MSTRX/USD:USD ← 1 news
+    NVDAX/USD:USD ← 1 news
+    SPYX/USD:USD ← 1 news
+    XAU/USD:USD ← 1 news
+
+🎯 Phase 2 · Scoring — 1 opportunity(ies)
+▼ MSTRX/USD:USD  SHORT
+  score 75 · close 24h · leverage 3x
+/open MSTRX 3
+8 candidates · 1/8 passed ≥ 60.0 
+
+🤖 Phase 3 · Close review — 0 open trades
+```
 
 ## Workflow
 

@@ -491,223 +491,175 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 # =========================
 # SCAN — presentación en dos niveles (scan_phases)
 # =========================
-async def _run_scan_cycle(send) -> None:
-    """Ejecuta un ciclo completo de /scan enviando cada mensaje vía send(text).
+async def _run_scan_cycle(send, verbose: bool = False) -> None:
+    """Run a full /scan cycle and send one formatted message per phase."""
+    from app.src.scan_output import (
+        format_phase0_setup,
+        format_phase1_news,
+        format_phase2_scoring,
+        format_phase3_close,
+    )
 
-    send: async callable(text: str). Usado por cmd_scan (Telegram reply) y
-    por scheduled_scan (notify al chat fijo TELEGRAM_CHAT_ID).
-    """
-    _orig = send
-    _buf: list[str] = []
+    SUGGESTED_LEVERAGE.clear()
+    pairs = sorted(set(universe.all_symbols))
+    result: Dict[str, Any] = {
+        "active": len(pairs),
+        "spot": len(universe.spot_markets),
+        "futures": len(universe.futures_markets),
+        "threshold": cfg.SCORE_THRESHOLD,
+        "feed_count": 1,
+        "hold_policy": "24h",
+        "leverage_policy": "auto",
+        "trade_size_usd": cfg.TRADE_SIZE_USD,
+        "leverage": cfg.LEVERAGE,
+        "paper_mode": cfg.PAPER_MODE,
+        "auto_open_threshold": cfg.AUTO_TRADE_THRESHOLD_OPEN,
+        "auto_close_threshold": cfg.AUTO_TRADE_THRESHOLD_CLOSE,
+        "timeframes": ", ".join(cfg.TIMEFRAMES),
+        "mcp": cfg.MCP_ACTIVE,
+        "pairs": pairs,
+        "news_rows": [],
+        "matched": {},
+        "unmatched": [],
+        "resolved_count": 0,
+        "failed_count": 0,
+        "candidate_count": 0,
+        "scored": [],
+        "passed": [],
+        "opportunities": [],
+        "warnings": [],
+        "open_trades": [],
+        "close_actions": {},
+    }
 
-    async def send(text: str) -> None:
-        if "Phase " in str(text) and _buf:
-            await _orig("\n".join(_buf))
-            _buf.clear()
-        _buf.append(str(text))
+    if result["active"] == 0:
+        await send(format_phase0_setup(result, verbose))
+        return
 
-    # flush helper al final se invoca manualmente abajo
-    await send(phase("🔎", 1, "Kraken universe"))
     try:
-        SUGGESTED_LEVERAGE.clear()
-        # 1) Refresh Kraken universe
         await asyncio.to_thread(universe.refresh)
         logger.info(
             "scan universe: spot_markets=%d futures_markets=%d main_symbols=%d",
             len(universe.spot_markets), len(universe.futures_markets), len(universe.all_symbols),
         )
-        await send(task(
-            f"Kraken universe: {len(universe.all_symbols)} symbols — "
-            f"spot: {len(universe.spot_markets)}, futures: {len(universe.futures_markets)}."
-        ))
-        await send(task_ok(f"{len(universe.all_symbols)} símbolos cargados en Kraken"))
 
-        # Phase 1: local news pipeline filters tickers affected by recent news.
-        await send(phase("📰", 1, "noticias y tickers afectados"))
         news_days = max(1, int(os.getenv("NEWS_DAYS", "30")))
         rows = await asyncio.to_thread(
             news_pipeline_inst.build_macro_rows, universe, days=news_days, max_rows=10
         )
         logger.info("scan news payload: days=%d max_rows=10 rows=%d", news_days, len(rows))
-        logger.info(
-            "scan news rows: %s",
-            ", ".join(f"{r['ticker']} {r['direction']} {r['intensity']}" for r in rows) or "none",
-        )
 
-        if not rows:
-            LAST_SCAN.clear()
-            await send(task("No news with clear signal found."))
-            await send(task_skip("0 tickers afectados — sin señal clara"))
-            return
+        result["news_rows"] = rows
+        result["feed_count"] = max(1, len({r.get("source", "news") for r in rows}))
 
-        LAST_INTENSITIES.clear()
-        intensities = {r["ticker"]: r["intensity"] for r in rows}
-        open_tickers = {t["ticker"] for t in load_trades() if t["status"] == "open"}
-        missing = open_tickers - intensities.keys()
-        if missing:
-            # The scan keeps the top 10 rows for display; include open trades that
-            # fell outside it so they can still be closed on low strength.
-            full_rows = await asyncio.to_thread(
-                news_pipeline_inst.build_macro_rows, universe, days=news_days, max_rows=1000
-            )
-            intensities.update({r["ticker"]: r["intensity"] for r in full_rows if r["ticker"] in missing})
-        LAST_INTENSITIES.update(intensities)
-        closed = await _close_weak_trades(LAST_INTENSITIES)
-        if closed:
-            await send(task_ok(f"{closed} trade(s) cerrados por intensidad ≤ {cfg.AUTO_TRADE_THRESHOLD_CLOSE}"))
+        if rows:
+            LAST_INTENSITIES.clear()
+            intensities = {r["ticker"]: r["intensity"] for r in rows}
+            open_tickers = {t["ticker"] for t in load_trades() if t["status"] == "open"}
+            missing = open_tickers - intensities.keys()
+            if missing:
+                full_rows = await asyncio.to_thread(
+                    news_pipeline_inst.build_macro_rows, universe, days=news_days, max_rows=1000
+                )
+                intensities.update({r["ticker"]: r["intensity"] for r in full_rows if r["ticker"] in missing})
+            LAST_INTENSITIES.update(intensities)
+            await _close_weak_trades(LAST_INTENSITIES)
 
-        # Resumen 1 línea por noticia relevante (fuente + titular corto + tickers)
-        news_summaries = []
-        for r in rows:
-            news_summaries.append(
-                f"{r.get('source','news')}: “{r.get('title','')[:60]}” → {r['ticker']}"
-            )
-        await send(task(f"News fetched: {len(rows)} items — " + "; ".join(news_summaries)))
-
-        # Tickers afectados con nº de noticias
-        from collections import Counter
-        ticker_counts = Counter(r["ticker"] for r in rows)
-        affected = ", ".join(f"{t}: {n}" for t, n in sorted(ticker_counts.items()))
-        await send(task(f"Tickers afectados: {affected} ({len(ticker_counts)} en total)"))
-
-        # Keep only candidates that resolve on Kraken (existence + venue).
         news: Dict[str, Dict[str, Any]] = {r["ticker"]: r for r in rows}
-        news_tickers = ", ".join(sorted(news.keys()))
-        candidates: List[str] = []
         resolved: Dict[str, Tuple[str, str]] = {}
-        for ticker, r in news.items():
+        for ticker in news:
             res = universe.resolve(ticker)
-            if res is None:
-                continue
-            resolved[ticker] = res
-            candidates.append(ticker)
-        unresolved = sorted(set(news.keys()) - set(resolved.keys()))
-        if not candidates:
-            LAST_SCAN.clear()
-            await send(task(
-                f"Las noticias mencionaron {len(news)} ticker(s) ({news_tickers}) "
-                "pero ninguno se resolvió en Kraken."
-            ))
-            await send(task_fail(f"0/{len(news)} resueltos — no resueltos: {', '.join(unresolved) or 'ninguno'}"))
-            return
-        await send(task(f"Resolución en Kraken: {len(candidates)}/{len(news)} — no resueltos: {', '.join(unresolved) or 'ninguno'}"))
-        await send(task_ok(f"{len(candidates)}/{len(news)} tickers con noticia resueltos en Kraken"))
-        logger.info("scan candidates=%d: %s", len(candidates), ", ".join(candidates))
+            if res is not None:
+                resolved[ticker] = res
+        unmatched = sorted(set(news) - set(resolved))
+        result["matched"] = {
+            ticker: sum(1 for r in rows if r["ticker"] == ticker) for ticker in resolved
+        }
+        result["unmatched"] = unmatched
+        result["resolved_count"] = len(resolved)
+        result["failed_count"] = len(unmatched)
+        result["candidate_count"] = len(resolved)
 
-        # Phase 2: download OHLCV for macro + timing timeframes only, score, rank, top-N.
-        await send(phase("📊", 2, "scoring de candidatos"))
-        await asyncio.to_thread(data.download_for, candidates, timeframes=[cfg.MACRO_TF, cfg.TIMING_TF])
-
-        scored = []
-        for sym in candidates:
-            venue, symbol = resolved[sym]
-            daily = data.indicators_for(sym, cfg.MACRO_TF)
-            hourly = data.indicators_for(sym, cfg.TIMING_TF)
-            if not daily or not hourly:
-                continue
-            r = news[sym]
-            score = _composite_score(daily["indicators"], hourly["indicators"], daily["last"], r["direction"])
-            scored.append({
-                "ticker": sym, "venue": venue, "symbol": symbol,
-                "direction": r["direction"], "score": score,
-                "intensity": r["intensity"], "hold": r["hold"],
-                "last": daily["last"], "exit": r["exit"],
-            })
+        scored: List[Dict[str, Any]] = []
+        if resolved:
+            candidates = list(resolved)
+            await asyncio.to_thread(data.download_for, candidates, timeframes=[cfg.MACRO_TF, cfg.TIMING_TF])
+            for sym in candidates:
+                venue, symbol = resolved[sym]
+                daily = data.indicators_for(sym, cfg.MACRO_TF)
+                hourly = data.indicators_for(sym, cfg.TIMING_TF)
+                if not daily or not hourly:
+                    continue
+                r = news[sym]
+                score = _composite_score(daily["indicators"], hourly["indicators"], daily["last"], r["direction"])
+                scored.append({
+                    "ticker": sym, "venue": venue, "symbol": symbol,
+                    "direction": r["direction"], "score": score,
+                    "intensity": r["intensity"], "hold": r["hold"],
+                    "last": daily["last"], "exit": r["exit"],
+                })
 
         scored.sort(key=lambda x: x["score"], reverse=True)
         top = scored[:cfg.TOP_N]
-        if not top:
-            LAST_SCAN.clear()
-            await send(task("No candidates with usable market data."))
-            await send(task_fail("0 candidatos con datos de mercado"))
-            return
-
-        await send(task(f"Candidatos a scoring: {', '.join(s['ticker'] for s in scored)}"))
         passed = [s for s in top if s["score"] >= cfg.SCORE_THRESHOLD]
-        await send(task(f"Threshold: score ≥ {cfg.SCORE_THRESHOLD:.0f} → {len(passed)}/{len(top)} pasaron"))
+        result["scored"] = scored
+        result["passed"] = passed
 
-        for s in scored:  # todos, pasen o no
-            ok = "PASS" if s["score"] >= cfg.SCORE_THRESHOLD else "FAIL"
-            ind = s  # indicadores por ticker (valores concretos)
-            await send(task(
-                f"{s['ticker']} → score {s['score']} ({ok}) — "
-                f"news:{s['intensity']} last:{s['last']:.4f} hold:{s['hold']}"
-            ))
-
-        if not passed:
-            top_summary = ", ".join(f"{s['ticker']}({s['score']})" for s in top)
-            LAST_SCAN.clear()
-            await send(task(
-                f"Ninguno superó el umbral (score ≥ {cfg.SCORE_THRESHOLD:.0f}). "
-                f"Top: {top_summary}"
-            ))
-            await send(task_fail(f"0/{len(top)} pasaron el umbral"))
-            return
-
-        passed_summary = ", ".join(f"{s['ticker']}({s['score']})" for s in passed)
-        logger.info("scan passed=%d: %s", len(passed), passed_summary)
-        await send(task_ok(f"{len(passed)}/{len(top)} pasaron el umbral (score ≥ {cfg.SCORE_THRESHOLD:.0f})"))
-
-        # Validación de noticias
-        validated = len(passed)
-        await send(task(f"Validación de noticias: {validated}/{len(passed)} — motivo: noticia confirmada por el pipeline"))
-        # (si algún ticker de 'top' cae, aquí se reportaría el motivo)
-
-        # Leverage sugerido por MCP para cada oportunidad en este scan.
-        valid_rows: List[Dict[str, str]] = []
-        for s in passed:
-            valid_rows.append({
+        valid_rows: List[Dict[str, str]] = [
+            {
                 "ticker": s["ticker"],
                 "direction": s["direction"],
                 "intensity": str(s["intensity"]),
                 "hold": s["hold"],
                 "exit": s["exit"],
-            })
-
+            }
+            for s in passed
+        ]
         LAST_SCAN.clear()
         SUGGESTED_LEVERAGE.clear()
         LAST_SCAN.extend(valid_rows)
 
-        try:
+        if valid_rows:
             leverage_prompt = (
-                "Para cada ticker de esta lista, sugiere un apalancamiento (1-10) "
-                "para abrir la dirección indicada. Responde SOLO con líneas "
-                "TICKER: número, una por ticker.\n\n"
+                "For each ticker in this list, suggest a leverage (1-10) "
+                "for the indicated direction. Reply with ONLY lines "
+                "TICKER: number, one per ticker.\n\n"
                 + "\n".join(f"{r['ticker']} {r['direction']}" for r in valid_rows)
             )
-            leverage_ans = await mcp_client.run_macro_prompt(leverage_prompt)
-            for line in leverage_ans.splitlines():
-                if ":" in line:
-                    tk, _, lv = line.partition(":")
-                    try:
-                        lv_f = float(lv.strip())
-                        if lv_f > 0:
-                            SUGGESTED_LEVERAGE[tk.strip()] = lv_f
-                    except ValueError:
-                        pass
-        except Exception as e:
-            logger.exception("leverage suggestions failed: %s", e)
-            await send(task(f"Leverage sugerido: no disponible para todos — {e}"))
+            try:
+                leverage_ans = await mcp_client.run_macro_prompt(leverage_prompt)
+                for line in leverage_ans.splitlines():
+                    if ":" in line:
+                        tk, _, lv = line.partition(":")
+                        try:
+                            lv_f = float(lv.strip())
+                            if lv_f > 0:
+                                SUGGESTED_LEVERAGE[tk.strip()] = lv_f
+                        except ValueError:
+                            pass
+            except Exception as e:
+                logger.exception("leverage suggestions failed: %s", e)
 
-        for r in valid_rows:
-            lv = SUGGESTED_LEVERAGE.get(r["ticker"])
-            if lv is not None:
-                await send(task(f"Leverage sugerido: {lv:.0f}x para {r['ticker']} — respuesta del MCP"))
-            else:
-                await send(task(f"Leverage sugerido: no disponible para {r['ticker']} — el MCP no devolvió valor"))
-
-        # Bloque de oportunidades (flecha + score coloreado)
-        opportunity_rows = []
-        for i, r in enumerate(valid_rows, 1):
-            opportunity_rows.append({
-                "symbol": r["ticker"],
-                "direction": r["direction"],
-                "score": next((s["score"] for s in passed if s["ticker"] == r["ticker"]), 0),
-                "hold": r["hold"],
+        opportunities = []
+        warnings = []
+        for s in scored:
+            if s["score"] < cfg.SCORE_THRESHOLD:
+                continue
+            leverage = SUGGESTED_LEVERAGE.get(s["ticker"])
+            if leverage is None:
+                warnings.append(f"leverage unavailable for {s['ticker']}")
+                leverage = 3
+            opportunities.append({
+                "ticker": s["ticker"],
+                "direction": s["direction"],
+                "score": s["score"],
+                "hold": s["hold"],
+                "leverage": leverage,
+                "leverage_arg": leverage,
             })
-        await send(task(f"Oportunidades abiertas: {len(opportunity_rows)}"))
-        await send(opportunity_block(opportunity_rows))
-        await send(task_ok(f"{len(opportunity_rows)} oportunidad(es) ≥ {cfg.SCORE_THRESHOLD:.0f}"))
+        opportunities.sort(key=lambda x: x["score"], reverse=True)
+        result["opportunities"] = opportunities
+        result["warnings"] = warnings
 
         auto_opened = 0
         for s in passed:
@@ -722,57 +674,51 @@ async def _run_scan_cycle(send) -> None:
                     f"Strength: {trade['intensity']} (≥ {cfg.AUTO_TRADE_THRESHOLD_OPEN}) | "
                     f"Exit: {trade['exit_condition']}"
                 )
-        if auto_opened:
-            await send(task_ok(f"{auto_opened} trade(s) auto-abiertos por intensidad ≥ {cfg.AUTO_TRADE_THRESHOLD_OPEN}"))
 
-        # Phase 3: AI close suggestions for currently open trades.
-        await send(phase("🤖", 3, "sugerencias de cierre con IA"))
-        try:
-            trades = load_trades()
-            open_trades = [t for t in trades if t["status"] == "open"]
-            if not open_trades:
-                await send(task("Trades abiertos: 0 — nada que evaluar"))
-                await send(task_skip("0 cerrados, 0 mantenidos"))
-            else:
-                trade_lines = []
-                for t in open_trades:
-                    cur = await asyncio.to_thread(router.get_price, t["ticker"])
-                    roi = _calc_roi(t["entry_price"], cur, t["direction"]) if cur else None
-                    roi_s = f"{roi:.2f}%" if roi is not None else "n/a"
-                    cur_s = f"{cur:.4f}" if cur else "n/a"
-                    trade_lines.append(
-                        f"#{t['id']} {t['ticker']} {t['direction']} entry {t['entry_price']:.4f} "
-                        f"cur {cur_s} ROI {roi_s} exit {t.get('exit_condition','—')}"
-                    )
-                for t in open_trades:
-                    cur = await asyncio.to_thread(router.get_price, t["ticker"])
-                    horas = 0  # placeholder: se calcularía con entry_time si se desea
-                    await send(task(
-                        f"{t['ticker']} {t['direction']} abierto {horas}h → AI: HOLD — "
-                        f"ROI {(_calc_roi(t['entry_price'], cur, t['direction']) if cur else 'n/a')}"
-                    ))
-                prompt = (
-                    "You are a trading assistant. Below are open trades and recent macro news context. "
-                    "For each trade, say CLOSE or KEEP with a one-line reason. Reply as a numbered list matching trade ids.\n\n"
-                    + "\n".join(trade_lines)
-                    + "\n\nBe conservative: only suggest CLOSE if the news/thesis clearly invalidated the trade."
+        open_trades = [t for t in load_trades() if t["status"] == "open"]
+        result["open_trades"] = open_trades
+        close_actions: Dict[int, Dict[str, str]] = {}
+        if open_trades:
+            trade_lines = []
+            for t in open_trades:
+                cur = await asyncio.to_thread(router.get_price, t["ticker"])
+                roi = _calc_roi(t["entry_price"], cur, t["direction"]) if cur else None
+                roi_s = f"{roi:.2f}%" if roi is not None else "n/a"
+                cur_s = f"{cur:.4f}" if cur else "n/a"
+                t["pnl"] = roi_s
+                trade_lines.append(
+                    f"#{t['id']} {t['ticker']} {t['direction']} entry {t['entry_price']:.4f} "
+                    f"cur {cur_s} ROI {roi_s} exit {t.get('exit_condition', 'n/a')}"
                 )
+            prompt = (
+                "You are a trading assistant. Below are open trades and recent macro news context. "
+                "For each trade, say CLOSE or KEEP with a one-line reason. Reply as a numbered list matching trade ids.\n\n"
+                + "\n".join(trade_lines)
+                + "\n\nBe conservative: only suggest CLOSE if the news/thesis clearly invalidated the trade."
+            )
+            try:
                 ans = await mcp_client.run_macro_prompt(prompt)
-                await send("*AI close suggestions*\n" + ans)
-                await send(task_ok(f"{len(open_trades)} trade(s) evaluados por la IA"))
-        except Exception as e:
-            logger.exception("scan close suggestions failed: %s", e)
-            await send(task_fail(f"IA close suggestions no disponibles: {e}"))
+                for t in open_trades:
+                    line = next(
+                        (ln for ln in ans.splitlines() if str(t["id"]) in ln or t["ticker"] in ln),
+                        "",
+                    )
+                    action = "CLOSE" if "CLOSE" in line.upper() and "KEEP" not in line.upper() else "KEEP"
+                    reason = line.split("->", 1)[-1].strip(" —") if line else "no action recommended"
+                    close_actions[t["id"]] = {"action": action, "reason": reason}
+            except Exception as e:
+                logger.exception("scan close suggestions failed: %s", e)
+                for t in open_trades:
+                    close_actions[t["id"]] = {"action": "KEEP", "reason": "AI unavailable"}
+        result["close_actions"] = close_actions
+
+        await send(format_phase0_setup(result, verbose))
+        await send(format_phase1_news(result, verbose))
+        await send(format_phase2_scoring(result, verbose))
+        await send(format_phase3_close(result))
     except Exception as e:
         logger.exception("scan error: %s", e)
-        if _buf:
-            await _orig("\n".join(_buf))
-            _buf.clear()
-        await _orig(f"❌ Error: {str(e) or type(e).__name__}")
-    finally:
-        if _buf:
-            await _orig("\n".join(_buf))
-            _buf.clear()
+        await send(f"❌ Error: {str(e) or type(e).__name__}")
 
 
 async def scheduled_scan(interval: float) -> None:
@@ -788,7 +734,8 @@ async def scheduled_scan(interval: float) -> None:
 
 
 async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await _run_scan_cycle(update.message.reply_text)
+    verbose = bool(context.args) and context.args[0].lower() == "verbose"
+    await _run_scan_cycle(update.message.reply_text, verbose=verbose)
 
 
 async def cmd_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -950,8 +897,7 @@ INDEX_HTML = r"""
 <head>
   <meta charset="utf-8">
   <title>Kraken Macro Trader</title>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
+  <link rel="icon" href="data:,">
   <style>
     body { background:#0e1117; color:#e6e6e6; font-family:system-ui,sans-serif; margin:20px; }
     h1 { margin:0 0 10px; }
@@ -964,7 +910,8 @@ INDEX_HTML = r"""
     .paper { color:#f0a800; font-size:12px; }
     .real { color:#58a6ff; font-size:12px; }
     .charts { display:grid; grid-template-columns:repeat(auto-fill,minmax(450px,1fr)); gap:20px; }
-    .chart-card { background:#161b22; border:1px solid #21262d; border-radius:8px; padding:14px; flex:1; min-height: 380px; }
+    .chart-card { background:#161b22; border:1px solid #21262d; border-radius:8px; padding:14px; flex:1; min-height: 420px; position: relative; }
+    #main-chart { position:absolute; inset:0; width:100%; height:100%; display:block; }
     .chart-card h3 { margin:0 0 8px; font-size:16px; }
     .chart-card .meta { color:#8b949e; font-size:12px; margin-top:8px; }
     .info-card { background:#161b22; border:1px solid #21262d; border-radius:8px; padding:14px; flex:1; }
@@ -1025,8 +972,6 @@ INDEX_HTML = r"""
     <tbody></tbody>
   </table>
 
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom"></script>
   <script>
     const tfSelect = document.getElementById('tf-select');
     const limitSelect = document.getElementById('limit-select');
@@ -1036,7 +981,9 @@ INDEX_HTML = r"""
     const tickerStats = document.getElementById('ticker-stats');
     const tickerIndicators = document.getElementById('ticker-indicators');
     let mainChart = null;
+    let chartLoading = false;
     let allTrades = [];
+    let lastChart = null;
 
     function fmt(x) { return x == null ? '—' : Number(x).toFixed(4); }
 
@@ -1111,7 +1058,7 @@ INDEX_HTML = r"""
             '<b>Status:</b> ' + escapeHtml(open.status) + '<br>' +
             '<b>Entry:</b> ' + fmt(open.entry_price) + '<br>' +
             '<b>Current:</b> ' + fmt(cur) + '<br>' +
-            '<b>ROI:</b> <span class="' + (open.roi != null and open.roi >= 0 and 'pos' or 'neg') + '">' + roi + '</span>' +
+            '<b>ROI:</b> <span class="' + (open.roi != null && open.roi >= 0 ? 'pos' : 'neg') + '">' + roi + '</span>' +
             '<br><b>24h Change:</b> ' + ch24 +
             '<br><b>7d Change:</b> ' + ch7d +
             '<br><b>Volatility:</b> ' + vol +
@@ -1131,88 +1078,125 @@ INDEX_HTML = r"""
     }
 
     async function loadChart() {
+      if (chartLoading) return;
       const ticker = tickerSelect.value;
       if (!ticker) { status.textContent = 'Select a ticker'; return; }
       const tf = tfSelect.value;
       const limit = limitSelect.value;
       status.textContent = 'Loading…';
+      chartLoading = true;
       try {
         const resp = await fetch('/api/history/' + encodeURIComponent(ticker) +
           '?timeframe=' + encodeURIComponent(tf) + '&limit=' + encodeURIComponent(limit));
         const hist = await resp.json();
+        if (!Array.isArray(hist) || hist.length === 0) {
+          status.textContent = 'No data for ' + ticker + ' (' + tf + ')';
+          if (mainChart) { mainChart.destroy(); mainChart = null; }
+          return;
+        }
         const tTrades = allTrades.filter(t => t.ticker === ticker);
-        drawMainChart(ticker, hist, tf, tTrades);
+        drawCandleChart(ticker, hist, tf, tTrades);
         status.textContent = hist.length + ' bars · ' + tf + ' · ' + new Date().toLocaleTimeString();
       } catch (e) {
         status.textContent = 'Error loading history';
         console.error(e);
+      } finally {
+        chartLoading = false;
       }
     }
 
-    function drawMainChart(ticker, hist, tf, trades) {
-      const ctx = document.getElementById('main-chart');
-      if (mainChart) { mainChart.destroy(); mainChart = null; }
-      mainChart = new Chart(ctx, {
-        type: 'line',
-        data: {
-          labels: [],
-          data: hist.map(p => ({ x: p.t, y: p.close })),
-          parsing: false,
-          borderColor: '#58a6ff',
-          backgroundColor: 'rgba(88,166,255,0.08)',
-          fill: false,
-          tension: 0.2,
-          pointRadius: 0,
-          borderWidth: 2,
-        },
-        options: {
-          responsive: true,
-          interaction: { mode: 'nearest', intersect: false },
-          plugins: {
-            legend: { labels: { color: '#e6e6e6' } },
-            title: { display: true, text: ticker + ' — ' + tf, color: '#e6e6e6' },
-            zoom: {
-              wheel: { enabled: true },
-              pinch: { enabled: true },
-              drag: { enabled: true, mode: 'x', threshold: 5,
-                backgroundColor: 'rgba(225,225,225,0.1)',
-                borderColor: 'rgba(225,225,225,0.3)', borderWidth: 1 },
-              mode: 'x'
-            }
-          },
-          scales: {
-            x: { type: 'time', time: { unit: 'hour' }, ticks: { color: '#8b949e', maxTicksLimit: 8 } },
-            y: { ticks: { color: '#8b949e' } }
-          }
-        }
+    function drawCandleChart(ticker, hist, tf, trades) {
+      const canvas = document.getElementById('main-chart');
+      const card = canvas.parentElement;
+      const dpr = window.devicePixelRatio || 1;
+      const w = card.clientWidth || 800;
+      const h = card.clientHeight || 420;
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      if (!window._chartResize) {
+        window._chartResize = new ResizeObserver(() => {
+          if (lastChart) drawCandleChart(lastChart.ticker, lastChart.hist, lastChart.tf, lastChart.trades);
+        });
+        window._chartResize.observe(card);
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = '#161b22';
+      ctx.fillRect(0, 0, w, h);
+      if (!hist || !hist.length) return;
+
+      const n = hist.length;
+      const prices = [];
+      hist.forEach(p => prices.push(p.o, p.h, p.l, p.c));
+      let min = Math.min(...prices);
+      let max = Math.max(...prices);
+      if (!isFinite(min) || !isFinite(max)) return;
+      const pad = (max - min) * 0.1 || 1;
+      min -= pad;
+      max += pad;
+
+      const top = 24;
+      const plotBottom = h * 0.78;
+      const plotH = plotBottom - top;
+      const slot = w / n;
+      const bw = Math.max(1, slot * 0.65);
+      const x = i => (i + 0.5) * slot;
+      const y = v => top + (1 - (v - min) / (max - min)) * plotH;
+
+      hist.forEach((p, i) => {
+        const up = p.c >= p.o;
+        const color = up ? '#2ecc71' : '#e74c3c';
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.moveTo(x(i), y(p.h));
+        ctx.lineTo(x(i), y(p.l));
+        ctx.stroke();
+        const bodyTop = y(Math.max(p.o, p.c));
+        const bodyH = Math.max(1, y(Math.min(p.o, p.c)) - bodyTop);
+        ctx.fillRect(x(i) - bw / 2, bodyTop, bw, bodyH);
       });
 
-      // Trade markers: entries (circle) and exits (square)
-      const tTrades = trades || [];
-      const entries = tTrades.map(t => ({ x: new Date(t.entry_time), y: t.entry_price, dir: t.direction }));
-      const exits = tTrades.filter(t => t.status === 'closed' && t.exit_price && t.exit_time)
-        .map(t => ({ x: new Date(t.exit_time), y: t.exit_price, dir: t.direction }));
-      mainChart.data.datasets.push({
-        label: 'Entries',
-        type: 'scatter',
-        data: entries,
-        pointRadius: 7,
-        pointStyle: 'circle',
-        showLine: false,
-        backgroundColor: entries.map(e => e.dir === 'LONG' ? '#2ecc71' : '#e74c3c'),
+      const maxV = Math.max(...hist.map(p => p.v), 1);
+      const volTop = h * 0.8;
+      const volH = h - volTop - 12;
+      hist.forEach((p, i) => {
+        const up = p.c >= p.o;
+        ctx.fillStyle = up ? 'rgba(46,204,113,0.45)' : 'rgba(231,76,60,0.45)';
+        ctx.fillRect(x(i) - bw / 2, volTop + volH * (1 - p.v / maxV), bw, volH * (p.v / maxV));
       });
-      mainChart.data.datasets.push({
-        label: 'Exits',
-        type: 'scatter',
-        data: exits,
-        pointRadius: 7,
-        pointStyle: 'rect',
-        showLine: false,
-        backgroundColor: exits.map(e => e.dir === 'LONG' ? '#27ae60' : '#c0392b'),
-        borderColor: '#ffffff',
-        borderWidth: 1,
+
+      ctx.fillStyle = '#8b949e';
+      ctx.font = '11px system-ui,sans-serif';
+      ctx.fillText(ticker + ' — ' + tf, 8, 14);
+      ctx.fillText('Price', 8, top - 6);
+
+      const t0 = hist[0].t;
+      const t1 = hist[n - 1].t;
+      const xT = ts => 8 + (ts - t0) / (t1 - t0 || 1) * (w - 16);
+      (trades || []).forEach(t => {
+        if (!t.entry_time) return;
+        const ts = new Date(t.entry_time).getTime();
+        if (!isFinite(ts) || ts < t0 || ts > t1) return;
+        const cx = xT(ts);
+        const cy = y(t.entry_price);
+        const isLong = t.direction === 'LONG';
+        ctx.fillStyle = isLong ? '#2ecc71' : '#e74c3c';
+        ctx.beginPath();
+        if (isLong) {
+          ctx.moveTo(cx, cy - 7);
+          ctx.lineTo(cx - 5, cy + 4);
+          ctx.lineTo(cx + 5, cy + 4);
+        } else {
+          ctx.moveTo(cx, cy + 7);
+          ctx.lineTo(cx - 5, cy - 4);
+          ctx.lineTo(cx + 5, cy - 4);
+        }
+        ctx.closePath();
+        ctx.fill();
       });
-      mainChart.update();
+      lastChart = { ticker, hist, tf, trades };
     }
 
     async function loadPnlTotal() {

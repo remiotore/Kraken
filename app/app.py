@@ -83,7 +83,7 @@ WELCOME = (
     "/scan — refresh Kraken tickers, compute indicators, and run macro scan\n"
     "/open <n|ticker> [leverage] — open a scan result immediately\n"
     "/close <id|ticker>|all — close a trade or all open trades\n"
-    "/roi [id|ticker] — ROI for a trade or all open trades\n"
+    "/profit [id|ticker] — profit for a trade or all trades\n"
     "/status — open trades and ROI\n"
     "/list — main Kraken tickers\n"
     f"🌐 Dashboard: http://127.0.0.1:{cfg.FLASK_PORT}/"
@@ -626,8 +626,9 @@ async def _run_scan_cycle(send, verbose: bool = False) -> None:
                 "TICKER: number, one per ticker.\n\n"
                 + "\n".join(f"{r['ticker']} {r['direction']}" for r in valid_rows)
             )
+            if verbose:
+                await send("🔍 *MCP leverage prompt*\n" + leverage_prompt)
             try:
-                leverage_ans = await mcp_client.run_macro_prompt(leverage_prompt)
                 for line in leverage_ans.splitlines():
                     if ":" in line:
                         tk, _, lv = line.partition(":")
@@ -654,6 +655,7 @@ async def _run_scan_cycle(send, verbose: bool = False) -> None:
                 "direction": s["direction"],
                 "score": s["score"],
                 "hold": s["hold"],
+                "intensity": s["intensity"],
                 "leverage": leverage,
                 "leverage_arg": leverage,
             })
@@ -696,6 +698,8 @@ async def _run_scan_cycle(send, verbose: bool = False) -> None:
                 + "\n".join(trade_lines)
                 + "\n\nBe conservative: only suggest CLOSE if the news/thesis clearly invalidated the trade."
             )
+            if verbose:
+                await send("🔍 *MCP close-review prompt*\n" + prompt)
             try:
                 ans = await mcp_client.run_macro_prompt(prompt)
                 for t in open_trades:
@@ -740,7 +744,14 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not context.args:
-        await update.message.reply_text("Usage: /open <n|ticker> [leverage]")
+        if not LAST_SCAN:
+            await update.message.reply_text("No available trades to open")
+            return
+        lines = ["📋 *Available trades to open*"]
+        for i, r in enumerate(LAST_SCAN, 1):
+            lines.append(f"{i}. {r['ticker']} {r['direction']}")
+        lines.append("\nUse /open <n|ticker> [leverage] to open one.")
+        await update.message.reply_text("\n".join(lines))
         return
     query = context.args[0].strip()
 
@@ -838,16 +849,40 @@ async def cmd_close(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(f"✅ Trade #{t['id']} closed. ROI {roi:.2f}%")
 
 
-async def cmd_roi(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_profit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     trades = load_trades()
     if not context.args:
         if not trades:
             await update.message.reply_text("No trades.")
             return
-        lines = ["📊 *Trade ROI*"]
+        lines = ["💰 *Trade Profit*"]
+        realized = 0.0
+        unrealized = 0.0
         for t in trades:
-            lines.append(await _trade_roi_line_async(t))
-        await update.message.reply_text("\n".join(lines))
+            line = await _trade_roi_line_async(t)
+            lines.append(line)
+            roi = None
+            if t["status"] == "open":
+                current = await asyncio.to_thread(router.get_price, t["ticker"])
+                exit_price = current
+            else:
+                exit_price = t.get("exit_price")
+            if exit_price:
+                roi = _calc_roi(t["entry_price"], exit_price, t["direction"])
+            if roi is not None:
+                notional = (t.get("size") or 0) * t["entry_price"]
+                profit = notional * roi / 100.0
+                if t["status"] == "open":
+                    unrealized += profit
+                else:
+                    realized += profit
+        lines.append(f"Realized profit: ${realized:.2f}")
+        lines.append(f"Unrealized profit: ${unrealized:.2f}")
+        initial = len(trades) * cfg.TRADE_SIZE_USD
+        current = initial + realized + unrealized
+        lines.append(f"Initial balance: ${initial:.2f}")
+        lines.append(f"Current balance: ${current:.2f}")
+        await update.message.reply_text("\\n".join(lines))
         return
     query = context.args[0].strip()
     if query.isdigit():
@@ -1419,7 +1454,7 @@ async def main_async():
     tg_app.add_handler(CommandHandler("open", cmd_open))
     tg_app.add_handler(CommandHandler("close", cmd_close))
     tg_app.add_handler(CommandHandler("scan", cmd_scan))
-    tg_app.add_handler(CommandHandler("roi", cmd_roi))
+    tg_app.add_handler(CommandHandler("profit", cmd_profit))
     tg_app.add_handler(CommandHandler("list", cmd_list))
     tg_app.add_error_handler(_telegram_error_handler)
 
@@ -1437,7 +1472,7 @@ async def main_async():
     asyncio.create_task(check_exit_conditions())
     if cfg.AUTO_TRADE_REFRESH_SECONDS > 0:
         asyncio.create_task(scheduled_scan(cfg.AUTO_TRADE_REFRESH_SECONDS))
-    logger.info("Telegram bot ready. Commands: /help /model /mcp /scan /open <n|ticker> [leverage] /close <id|ticker>|all /roi [x] /status /list")
+    logger.info("Telegram bot ready. Commands: /help /model /mcp /scan /open <n|ticker> [leverage] /close <id|ticker>|all /profit [x] /status /list")
 
     asyncio.create_task(_preload_market_data())
 

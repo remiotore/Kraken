@@ -30,9 +30,10 @@ def _read_trades_file() -> List[Dict[str, Any]]:
 
 
 def _write_trades_file(trades: List[Dict[str, Any]]) -> None:
-    with TRADES_TMP.open("w", encoding="utf-8") as f:
+    with open(TRADES_FILE, "w", encoding="utf-8") as f:
         json.dump(trades, f, ensure_ascii=False, indent=2)
-    os.replace(TRADES_TMP, TRADES_FILE)
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def load_trades() -> List[Dict[str, Any]]:

@@ -103,7 +103,7 @@ def format_phase2_scoring(result: Dict[str, Any], verbose: bool = False) -> str:
         leverage = opp.get("leverage")
         lev = f"{leverage:g}x" if isinstance(leverage, (int, float)) else "n/a"
         lines.append(f"▼ {ticker}  {opp.get('direction', '')}")
-        lines.append(f"  score {opp.get('score')} · close {opp.get('hold', 'n/a')} · leverage {lev}")
+        lines.append(f"  score {opp.get('score')} · close {opp.get('hold', 'n/a')} · leverage {lev} · intensity {opp.get('intensity', 'n/a')}")
         lines.append(f"/open {base} {opp.get('leverage_arg', 3)}")
     if len(opportunities) > 5:
         lines.append(f"… +{len(opportunities) - 5} more (use /scan verbose)")

@@ -62,6 +62,7 @@ def should_auto_close(intensity: int) -> bool:
 
 # Market data + indicators (only the two timeframes the pipeline uses)
 DATA_DIR = Path("market_data")
+SPOT_QUOTE_RANK = {"USD": 0, "USDT": 1, "USDC": 2, "EUR": 3, "GBP": 4}
 TIMEFRAMES = ["1h", "1d"]
 OHLCV_LIMIT = 200
 INDICATOR_TF = "1h"
@@ -125,3 +126,6 @@ def setup_logging() -> logging.Logger:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     return logging.getLogger("macro-trader")
+
+
+logger = logging.getLogger("macro-trader")

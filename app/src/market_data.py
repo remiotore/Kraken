@@ -16,6 +16,14 @@ import talib
 from app.src.config import DATA_DIR, INDICATOR_TF, OHLCV_LIMIT, TIMEFRAMES, logger
 
 
+def _calc_roi(entry: float, exit_price: float, direction: str) -> float:
+    if not entry:
+        return 0.0
+    if str(direction).upper() == "SHORT":
+        return (entry - exit_price) / entry * 100.0
+    return (exit_price - entry) / entry * 100.0
+
+
 def _clean(value: Any) -> Optional[float]:
     """Convierte un valor (posiblemente NaN) de ta-lib/numpy a float o None."""
     try:

@@ -87,7 +87,7 @@ class KrakenUniverse:
 
     def _consider(self, store: Dict[str, Tuple[str, str]], base: str, sym: str, quote: str) -> None:
         prev = store.get(base)
-        if prev is None or self.SPOT_QUOTE_RANK[quote] < self.SPOT_QUOTE_RANK[prev[1]]:
+        if prev is None or SPOT_QUOTE_RANK[quote] < SPOT_QUOTE_RANK[prev[1]]:
             store[base] = (sym, quote)
 
     def _build_categories(self) -> None:
@@ -107,7 +107,7 @@ class KrakenUniverse:
                 continue
             base = (m.get("base") or "").upper()
             quote = (m.get("quote") or "").upper()
-            if quote not in self.SPOT_QUOTE_RANK:
+            if quote not in SPOT_QUOTE_RANK:
                 continue
             if self._is_xstock(base, quote):
                 self._consider(best_xstock, base, sym, quote)
